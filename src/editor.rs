@@ -519,87 +519,133 @@ pub fn tabs(ctx: &egui::Context, documents: &Documents, config: &Config) -> Opti
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(&mut bar, |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    for (index, document) in documents.items.iter().enumerate() {
-                        let active = index == documents.active;
-                        let foreground = palette.tab_text(active);
-                        let fill = if active {
-                            palette.secondary_container
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let tab = egui::Frame::NONE
-                            .fill(fill)
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.set_min_width(config.interface.tab_min_width);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    if document.dirty() {
-                                        let (dot, _) = ui.allocate_exact_size(
-                                            egui::vec2(6.0, config.interface.tab_font_size),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(
-                                            dot.center(),
-                                            2.5,
-                                            palette.primary,
-                                        );
-                                    }
-                                    if config.interface.show_file_icons {
-                                        let ext = document
-                                            .path
-                                            .as_deref()
-                                            .and_then(std::path::Path::extension)
-                                            .and_then(std::ffi::OsStr::to_str);
-                                        let icon = match ext {
-                                            Some("rs" | "js" | "ts" | "c" | "cpp" | "py") => "<>",
-                                            Some("toml" | "json" | "yaml" | "yml") => "{}",
-                                            _ => "≡",
-                                        };
-                                        ui.label(
-                                            RichText::new(icon).color(palette.on_surface_variant),
-                                        );
-                                    }
-                                    ui.label(
-                                        RichText::new(truncate_tab_name(
-                                            &document.name(),
-                                            config.interface.tab_max_chars,
-                                        ))
-                                        .size(config.interface.tab_font_size)
-                                        .color(foreground),
-                                    );
-                                });
-                            });
-                        if active {
-                            ui.painter().hline(
-                                tab.response.rect.x_range(),
-                                tab.response.rect.bottom(),
-                                egui::Stroke::new(2.0_f32, palette.primary),
-                            );
-                            let key = ui.id().with("visible active tab");
-                            let previous = ui.data_mut(|data| data.get_temp::<u64>(key));
-                            if previous != Some(document.id) {
-                                tab.response.scroll_to_me(None);
-                                ui.data_mut(|data| data.insert_temp(key, document.id));
-                            }
-                        }
-                        if ui
-                            .interact(
-                                tab.response.rect,
-                                ui.make_persistent_id(("synth_tab", document.id)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(document.display_path())
-                            .clicked()
-                        {
-                            action = Some(index);
-                        }
-                    }
+                    action = tab_items(ui, documents, config, None, None);
                 });
             action
         })
         .inner
+}
+
+pub(crate) fn tab_items(
+    ui: &mut egui::Ui,
+    documents: &Documents,
+    config: &Config,
+    color: Option<Color32>,
+    accent: Option<Color32>,
+) -> Option<usize> {
+    let palette = config.palette();
+    let style = config.layout.as_ref().map(|layout| &layout.tabs);
+    let accent = accent.unwrap_or(palette.primary);
+    let vertical = !ui.layout().is_horizontal();
+    let mut action = None;
+    for (index, document) in documents.items.iter().enumerate() {
+        let active = index == documents.active;
+        let foreground = color.unwrap_or_else(|| palette.tab_text(active));
+        let (foreground, fill) = if active {
+            (
+                style
+                    .and_then(|style| style.active_foreground)
+                    .map_or(foreground, |color| color.0),
+                style
+                    .and_then(|style| style.active_background)
+                    .map_or(palette.secondary_container, |color| color.0),
+            )
+        } else {
+            (foreground, Color32::TRANSPARENT)
+        };
+        let tab = egui::Frame::NONE
+            .fill(fill)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                let min_width = if vertical {
+                    config.interface.tab_min_width.min(ui.available_width())
+                } else {
+                    config.interface.tab_min_width
+                };
+                ui.set_min_width(min_width);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if document.dirty() {
+                        match style.and_then(|style| style.dirty_marker.as_deref()) {
+                            Some("") => {}
+                            Some(marker) => {
+                                ui.label(
+                                    RichText::new(marker)
+                                        .size(config.interface.tab_font_size)
+                                        .color(accent),
+                                );
+                            }
+                            None => {
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::vec2(6.0, config.interface.tab_font_size),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dot.center(), 2.5, accent);
+                            }
+                        }
+                    }
+                    let icons = style.and_then(|style| style.icons.as_ref());
+                    if icons.is_some() || config.interface.show_file_icons {
+                        let ext = document
+                            .path
+                            .as_deref()
+                            .and_then(std::path::Path::extension)
+                            .and_then(std::ffi::OsStr::to_str);
+                        let icon = if let Some(icons) = icons {
+                            ext.and_then(|ext| icons.extensions.get(&ext.to_lowercase()))
+                                .map_or(icons.default.as_str(), String::as_str)
+                        } else {
+                            match ext {
+                                Some("rs" | "js" | "ts" | "c" | "cpp" | "py") => "<>",
+                                Some("toml" | "json" | "yaml" | "yml") => "{}",
+                                _ => "≡",
+                            }
+                        };
+                        if !icon.is_empty() {
+                            ui.label(
+                                RichText::new(icon)
+                                    .color(color.unwrap_or(palette.on_surface_variant)),
+                            );
+                        }
+                    }
+                    let label = egui::Label::new(
+                        RichText::new(truncate_tab_name(
+                            &document.name(),
+                            config.interface.tab_max_chars,
+                        ))
+                        .size(config.interface.tab_font_size)
+                        .color(foreground),
+                    );
+                    ui.add(if vertical { label.truncate() } else { label });
+                });
+            });
+        if active {
+            ui.painter().hline(
+                tab.response.rect.x_range(),
+                tab.response.rect.bottom(),
+                egui::Stroke::new(2.0_f32, accent),
+            );
+            let key = ui.id().with("visible active tab");
+            let previous = ui.data_mut(|data| data.get_temp::<u64>(key));
+            if previous != Some(document.id) {
+                tab.response.scroll_to_me(None);
+                ui.data_mut(|data| data.insert_temp(key, document.id));
+            }
+        }
+        if ui
+            .interact(
+                tab.response.rect,
+                ui.make_persistent_id(("synth_tab", document.id)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(document.display_path())
+            .clicked()
+        {
+            action = Some(index);
+        }
+    }
+    action
 }
 
 fn truncate_tab_name(name: &str, max_chars: usize) -> String {

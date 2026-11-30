@@ -7,6 +7,7 @@ mod cursor_trail;
 mod document;
 mod editor;
 mod graphics;
+mod layout;
 mod recovery;
 mod terminal;
 
@@ -142,7 +143,7 @@ struct Synth {
     terminal_font_override: Option<f32>,
     terminal_error: Option<String>,
     config_error: Option<String>,
-    notice: Option<String>,
+    notice: Option<Reply>,
     confirmation: Option<Confirmation>,
     closing: bool,
     pending_focus: Option<Focus>,
@@ -213,7 +214,7 @@ impl Synth {
             terminal_font_override: None,
             terminal_error: None,
             config_error: None,
-            notice: setup_error.or(watch_error),
+            notice: setup_error.or(watch_error).map(Err),
             confirmation: None,
             closing: false,
             pending_focus: Some(Focus::Editor),
@@ -685,12 +686,12 @@ impl Synth {
                         document.dismissed_disk_change = None;
                     }
                 }
-                Err(error) => self.notice = Some(format!("File watcher: {error}")),
+                Err(error) => self.notice = Some(Err(format!("File watcher: {error}"))),
             }
             return;
         }
         let watcher = FileWatch::new(path, ctx.clone())
-            .map_err(|error| self.notice = Some(format!("File watcher: {error}")))
+            .map_err(|error| self.notice = Some(Err(format!("File watcher: {error}"))))
             .ok();
         self.watched_document = Some(WatchedDocument {
             id: document.id,
@@ -786,7 +787,7 @@ impl Synth {
                     });
                 }
             }
-            if let Some(error) = &self.notice {
+            if let Some(Err(error)) = &self.notice {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
         });
@@ -820,7 +821,7 @@ impl Synth {
                     }
                     return;
                 }
-                Err(error) => self.notice = Some(error),
+                Err(error) => self.notice = Some(Err(error)),
             }
         }
         self.confirmation = Some(confirmation);
@@ -970,27 +971,48 @@ impl Synth {
         }
 
         let interactive = self.terminal_open && self.confirmation.is_none();
-        let width = ctx.available_rect().width() * self.config.terminal.width_fraction;
-        let panel = match self.config.terminal.side {
-            Side::Left => egui::SidePanel::left("terminal"),
-            Side::Right => egui::SidePanel::right("terminal"),
-        };
+        let placement = self
+            .config
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.terminal)
+            .unwrap_or(layout::TerminalDock {
+                dock: match self.config.terminal.side {
+                    Side::Left => layout::Dock::Left,
+                    Side::Right => layout::Dock::Right,
+                },
+                fraction: self.config.terminal.width_fraction,
+            });
+        let dock = placement.dock;
+        let span = dock.span(ctx.available_rect()) * placement.fraction;
+        if span <= 0.0 {
+            return;
+        }
         let font_size = self.terminal_font_size();
         let background = self.config.palette().surface_container_lowest;
-        panel
-            .resizable(false)
-            .show_separator_line(true)
-            .exact_width(width * progress)
-            .frame(egui::Frame::NONE.fill(background))
-            .show(ctx, |ui| {
+        dock.show(
+            ctx,
+            egui::Id::new("terminal"),
+            span * progress,
+            egui::Frame::NONE.fill(background),
+            true,
+            |ui| {
                 let panel = ui.max_rect();
-                let offset = width * (1.0 - progress);
-                let origin = match self.config.terminal.side {
-                    Side::Left => panel.min - egui::vec2(offset, 0.0),
-                    Side::Right => panel.min,
+                let offset = span * (1.0 - progress);
+                let (origin, size) = match dock {
+                    layout::Dock::Left => (
+                        panel.min - egui::vec2(offset, 0.0),
+                        egui::vec2(span, panel.height()),
+                    ),
+                    layout::Dock::Right => (panel.min, egui::vec2(span, panel.height())),
+                    layout::Dock::Top => (
+                        panel.min - egui::vec2(0.0, offset),
+                        egui::vec2(panel.width(), span),
+                    ),
+                    layout::Dock::Bottom => (panel.min, egui::vec2(panel.width(), span)),
                 };
-                let rect = egui::Rect::from_min_size(origin, egui::vec2(width, panel.height()))
-                    .shrink(10.0);
+                let padding = 10.0_f32.min((size.x.min(size.y) - 1.0).max(0.0) / 2.0);
+                let rect = egui::Rect::from_min_size(origin, size).shrink(padding);
                 if self.terminal_open && self.terminal.is_none() && self.terminal_error.is_none() {
                     match Terminal::start(ui, rect, &self.config.terminal) {
                         Ok(terminal) => self.terminal = Some(terminal),
@@ -1026,7 +1048,17 @@ impl Synth {
                         self.terminal_error = None;
                     }
                 }
-            });
+            },
+        );
+    }
+
+    fn select_tab_from_ui(&mut self, index: usize) {
+        if self.confirmation.is_none() {
+            self.remember_pane();
+            self.documents.active = index;
+            self.restore_tab_cursor();
+            self.pending_focus = Some(Focus::Editor);
+        }
     }
 }
 
@@ -1058,8 +1090,9 @@ impl eframe::App for Synth {
                 .iter_mut()
                 .find(|doc| doc.id == id && doc.revision == revision)
             else {
-                self.notice =
-                    Some("Formatter result discarded because the document changed".into());
+                self.notice = Some(Err(
+                    "Formatter result discarded because the document changed".into(),
+                ));
                 continue;
             };
             match result {
@@ -1071,7 +1104,7 @@ impl eframe::App for Synth {
                     }
                     self.notice = None;
                 }
-                Err(error) => self.notice = Some(error),
+                Err(error) => self.notice = Some(Err(error)),
             }
         }
         while let Ok(request) = self.commands.try_recv() {
@@ -1079,7 +1112,7 @@ impl eframe::App for Synth {
             let _ = request.respond.send(reply);
         }
         for error in self.shell_errors.1.try_iter() {
-            self.notice = Some(error);
+            self.notice = Some(Err(error));
         }
         for action in self.shortcut_commands(ctx) {
             let result = match action {
@@ -1087,19 +1120,39 @@ impl eframe::App for Synth {
                 ShortcutAction::Shell(script) => self.run_shell_shortcut(ctx, script),
             };
             if let Err(error) = result {
-                self.notice = Some(error);
+                self.notice = Some(Err(error));
             }
         }
-        if let Some(index) = editor::tabs(ctx, &self.documents, &self.config)
-            && self.confirmation.is_none()
-        {
-            self.remember_pane();
-            self.documents.active = index;
-            self.restore_tab_cursor();
-            self.pending_focus = Some(Focus::Editor);
+        let custom_layout = self.config.layout.is_some();
+        if let Some(layout) = &self.config.layout {
+            let events = layout.show(
+                ctx,
+                &self.documents,
+                &self.config,
+                self.confirmation.is_none(),
+            );
+            for event in events {
+                match event {
+                    layout::Event::SelectTab(id) => {
+                        if let Some(index) =
+                            self.documents.items.iter().position(|doc| doc.id == id)
+                        {
+                            self.select_tab_from_ui(index);
+                        }
+                    }
+                    layout::Event::Command(command) => match self.execute(ctx, command) {
+                        Ok(message) => self.notice = (!message.is_empty()).then_some(Ok(message)),
+                        Err(error) => self.notice = Some(Err(error)),
+                    },
+                }
+            }
+        } else if let Some(index) = editor::tabs(ctx, &self.documents, &self.config) {
+            self.select_tab_from_ui(index);
         }
         self.check_document_on_disk(ctx);
-        editor::status(ctx, self.documents.current(), &self.config);
+        if !custom_layout {
+            editor::status(ctx, self.documents.current(), &self.config);
+        }
         if self.pending_focus == Some(Focus::Editor) {
             let id = Editor::id(self.documents.current(), self.active_pane);
             ctx.memory_mut(|memory| memory.request_focus(id));
@@ -1118,15 +1171,21 @@ impl eframe::App for Synth {
                 } else {
                     self.notice.as_ref()
                 };
-                for error in [
-                    self.config_error.as_ref(),
-                    self.recovery_error.as_ref(),
-                    notice,
-                ]
-                .into_iter()
-                .flatten()
+                for error in [&self.config_error, &self.recovery_error]
+                    .into_iter()
+                    .flatten()
                 {
                     ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if let Some(notice) = notice {
+                    match notice {
+                        Ok(message) => {
+                            ui.label(message);
+                        }
+                        Err(error) => {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                        }
+                    }
                 }
                 let mut reload = false;
                 ui.add_enabled_ui(!modal_open, |ui| {
@@ -1157,7 +1216,7 @@ impl eframe::App for Synth {
                                     if ui.button("Discard selected").clicked()
                                         && let Err(error) = recovery.discard()
                                     {
-                                        self.notice = Some(format!("Draft recovery: {error}"));
+                                        self.notice = Some(Err(format!("Draft recovery: {error}")));
                                     }
                                 });
                             });
@@ -1201,7 +1260,7 @@ impl eframe::App for Synth {
                     self.remember_pane();
                 });
                 if reload && let Err(error) = self.execute(ctx, Command::Reload) {
-                    self.notice = Some(error);
+                    self.notice = Some(Err(error));
                 }
             });
         self.editor.retain_documents(ctx, &self.documents);

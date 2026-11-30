@@ -14,6 +14,7 @@ use crate::{
     animation::{Animation, Direction, Style},
     command::Command,
     cursor_trail,
+    layout::Layout,
 };
 
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 8.0..=48.0;
@@ -33,10 +34,17 @@ pub struct Config {
     pub colors: Colors,
     pub terminal: Terminal,
     pub interface: Interface,
+    pub layout: Option<Layout>,
     pub animations: Animations,
     pub cursor_trail: cursor_trail::Settings,
     keybinds: Option<BTreeMap<String, Keybind>>,
     keybindings: Option<BTreeMap<String, Keybind>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayoutFile {
+    layout: Layout,
 }
 
 #[derive(Deserialize)]
@@ -91,7 +99,7 @@ pub enum Theme {
 }
 
 #[derive(Clone, Copy)]
-struct HexColor(Color32);
+pub(crate) struct HexColor(pub(crate) Color32);
 
 impl<'de> Deserialize<'de> for HexColor {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -500,7 +508,7 @@ impl FileWatch {
         Self::watch(path, ctx, true)
     }
 
-    fn watch(path: &Path, ctx: egui::Context, include_theme: bool) -> notify::Result<Self> {
+    fn watch(path: &Path, ctx: egui::Context, include_settings: bool) -> notify::Result<Self> {
         let directory = path
             .parent()
             .ok_or_else(|| notify::Error::generic("File has no parent directory"))?;
@@ -512,8 +520,11 @@ impl FileWatch {
                     || (!matches!(event.kind, EventKind::Access(_))
                         && event.paths.iter().any(|path| {
                             path.file_name() == filename.as_deref()
-                                || (include_theme
-                                    && path.file_name() == Some(std::ffi::OsStr::new("theme.toml")))
+                                || (include_settings
+                                    && matches!(
+                                        path.file_name().and_then(std::ffi::OsStr::to_str),
+                                        Some("theme.toml" | "layout.toml")
+                                    ))
                         }))
             });
             match changed {
@@ -676,6 +687,32 @@ impl Config {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{}: {error}", theme_path.display())),
+        }
+        let layout_path = path.with_file_name("layout.toml");
+        let layout_source = match fs::read_to_string(&layout_path) {
+            Ok(source) => {
+                if config.layout.is_some() {
+                    return Err(format!(
+                        "Use [layout] in either {} or {}, with one layout active at a time",
+                        path.display(),
+                        layout_path.display(),
+                    ));
+                }
+                let file: LayoutFile = toml::from_str(&source)
+                    .map_err(|error| format!("{}: {error}", layout_path.display()))?;
+                config.layout = Some(file.layout);
+                layout_path.as_path()
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path,
+            Err(error) => return Err(format!("{}: {error}", layout_path.display())),
+        };
+        if let Some(layout) = &mut config.layout {
+            layout
+                .validate()
+                .and_then(|()| {
+                    layout.resolve_actions(layout_source.parent().unwrap_or_else(|| Path::new("")))
+                })
+                .map_err(|error| format!("{}: {error}", layout_source.display()))?;
         }
         let bindings = config
             .bindings(path)

@@ -1,0 +1,698 @@
+use std::{collections::BTreeMap, path::Path};
+
+use eframe::egui::{self, Align, FontId, ScrollArea, Ui};
+use serde::Deserialize;
+
+use crate::{
+    command::Command,
+    config::{Config, HexColor},
+    document::{Document, Documents},
+    editor,
+};
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Layout {
+    pub panels: Vec<Panel>,
+    pub terminal: Option<TerminalDock>,
+    pub tabs: TabStyle,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dock {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Dock {
+    pub fn horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    pub fn span(self, rect: egui::Rect) -> f32 {
+        if self.horizontal() {
+            rect.height()
+        } else {
+            rect.width()
+        }
+    }
+
+    pub fn show(
+        self,
+        ctx: &egui::Context,
+        id: egui::Id,
+        size: f32,
+        frame: egui::Frame,
+        separator: bool,
+        contents: impl FnOnce(&mut Ui),
+    ) {
+        match self {
+            Self::Top | Self::Bottom => {
+                let panel = match self {
+                    Self::Top => egui::TopBottomPanel::top(id),
+                    _ => egui::TopBottomPanel::bottom(id),
+                };
+                panel
+                    .resizable(false)
+                    .show_separator_line(separator)
+                    .exact_height(size)
+                    .frame(frame)
+                    .show(ctx, contents);
+            }
+            Self::Left | Self::Right => {
+                let panel = match self {
+                    Self::Left => egui::SidePanel::left(id),
+                    _ => egui::SidePanel::right(id),
+                };
+                panel
+                    .resizable(false)
+                    .show_separator_line(separator)
+                    .exact_width(size)
+                    .frame(frame)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(size);
+                        contents(ui);
+                    });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalDock {
+    pub dock: Dock,
+    pub fraction: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    id: String,
+    dock: Dock,
+    size: f32,
+    #[serde(default)]
+    style: PanelStyle,
+    widgets: Vec<Widget>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Alignment {
+    Start,
+    Center,
+    End,
+}
+
+impl Alignment {
+    fn offset(self, free: f32) -> f32 {
+        match self {
+            Self::Start => 0.0,
+            Self::Center => free / 2.0,
+            Self::End => free,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PanelStyle {
+    align: Alignment,
+    padding: u8,
+    spacing: f32,
+    rounding: u8,
+    font_size: f32,
+    background: Option<HexColor>,
+    foreground: Option<HexColor>,
+    accent: Option<HexColor>,
+    button_background: Option<HexColor>,
+}
+
+impl Default for PanelStyle {
+    fn default() -> Self {
+        Self {
+            align: Alignment::Start,
+            padding: 6,
+            spacing: 6.0,
+            rounding: 4,
+            font_size: 13.0,
+            background: None,
+            foreground: None,
+            accent: None,
+            button_background: None,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TabStyle {
+    pub icons: Option<FileIcons>,
+    pub active_background: Option<HexColor>,
+    pub active_foreground: Option<HexColor>,
+    pub dirty_marker: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileIcons {
+    pub default: String,
+    pub extensions: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Widget {
+    Tabs,
+    Label {
+        #[serde(default)]
+        text: String,
+        field: Option<Field>,
+    },
+    Button {
+        text: String,
+        icon: Option<String>,
+        tooltip: Option<String>,
+        command: String,
+        #[serde(skip)]
+        action: Option<Command>,
+    },
+    Menu {
+        text: String,
+        icon: Option<String>,
+        items: Vec<MenuItem>,
+    },
+    Separator,
+    Space {
+        size: f32,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MenuItem {
+    text: String,
+    icon: Option<String>,
+    tooltip: Option<String>,
+    command: String,
+    #[serde(skip)]
+    action: Option<Command>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Field {
+    Document,
+    Path,
+    Encoding,
+    LineEnding,
+    Lines,
+    Line,
+    Column,
+    Dirty,
+}
+
+impl Field {
+    fn value(self, document: &Document) -> String {
+        match self {
+            Self::Document => document.name(),
+            Self::Path => document.display_path(),
+            Self::Encoding => document.encoding().to_string(),
+            Self::LineEnding => document.ending.label().to_owned(),
+            Self::Lines => document.line_count().to_string(),
+            Self::Line => document.position().0.to_string(),
+            Self::Column => document.position().1.to_string(),
+            Self::Dirty => if document.dirty() { "*" } else { "" }.into(),
+        }
+    }
+}
+
+pub enum Event {
+    Command(Command),
+    SelectTab(u64),
+}
+
+impl Layout {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(terminal) = self.terminal
+            && !(0.15..=0.85).contains(&terminal.fraction)
+        {
+            return Err("layout.terminal.fraction must be between 0.15 and 0.85".into());
+        }
+        if let Some(icons) = &self.tabs.icons {
+            for extension in icons.extensions.keys() {
+                if extension.is_empty()
+                    || extension.contains('.')
+                    || extension.to_lowercase() != *extension
+                {
+                    return Err(format!(
+                        "layout.tabs.icons.extensions: use a lowercase extension without a dot: {extension:?}"
+                    ));
+                }
+            }
+        }
+        let mut ids = std::collections::HashSet::new();
+        for panel in &self.panels {
+            if panel.id.trim().is_empty() || !ids.insert(&panel.id) {
+                return Err(format!(
+                    "layout.panels: expected a unique, nonempty id: {:?}",
+                    panel.id
+                ));
+            }
+            let range = if panel.dock.horizontal() {
+                24.0..=200.0
+            } else {
+                48.0..=500.0
+            };
+            if !range.contains(&panel.size) {
+                return Err(format!(
+                    "layout panel {:?}: size must be between {} and {}",
+                    panel.id,
+                    range.start(),
+                    range.end()
+                ));
+            }
+            let style = &panel.style;
+            if f32::from(style.padding) * 2.0 >= panel.size
+                || !(0.0..=64.0).contains(&style.spacing)
+                || !(8.0..=48.0).contains(&style.font_size)
+            {
+                return Err(format!(
+                    "layout panel {:?}: padding must fit inside the panel, spacing must be 0–64 and font_size must be 8–48",
+                    panel.id
+                ));
+            }
+            for (index, widget) in panel.widgets.iter().enumerate() {
+                let error = match widget {
+                    Widget::Label { text, field: None } if text.trim().is_empty() => {
+                        Some("expected label text or a field")
+                    }
+                    Widget::Button { text, .. } if text.trim().is_empty() => {
+                        Some("expected button text")
+                    }
+                    Widget::Menu { text, items, .. }
+                        if text.trim().is_empty()
+                            || items.is_empty()
+                            || items.iter().any(|item| item.text.trim().is_empty()) =>
+                    {
+                        Some("expected menu text and at least one named item")
+                    }
+                    Widget::Space { size } if !(0.0..=500.0).contains(size) => {
+                        Some("space size must be between 0 and 500")
+                    }
+                    _ => None,
+                };
+                if let Some(error) = error {
+                    return Err(format!(
+                        "layout panel {:?}, widget {}: {error}",
+                        panel.id,
+                        index + 1
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve_actions(&mut self, directory: &Path) -> Result<(), String> {
+        for panel in &mut self.panels {
+            for (index, widget) in panel.widgets.iter_mut().enumerate() {
+                let parse = |text: &str| -> Result<Command, String> {
+                    let words = shell_words::split(text).map_err(|error| error.to_string())?;
+                    if !words.first().is_some_and(|word| word == "synth") || text.contains('\0') {
+                        return Err("expected a built-in command beginning with synth".into());
+                    }
+                    let args = words
+                        .into_iter()
+                        .skip(1)
+                        .map(Into::into)
+                        .collect::<Vec<_>>();
+                    Command::parse(&args, directory)
+                };
+                let result = match widget {
+                    Widget::Button {
+                        command, action, ..
+                    } => parse(command).map(|value| *action = Some(value)),
+                    Widget::Menu { items, .. } => {
+                        items.iter_mut().enumerate().try_for_each(|(index, item)| {
+                            item.action =
+                                Some(parse(&item.command).map_err(|error| {
+                                    format!("menu item {}: {error}", index + 1)
+                                })?);
+                            Ok(())
+                        })
+                    }
+                    _ => Ok(()),
+                };
+                result.map_err(|error| {
+                    format!("layout panel {:?}, widget {}: {error}", panel.id, index + 1)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn show(
+        &self,
+        ctx: &egui::Context,
+        documents: &Documents,
+        config: &Config,
+        enabled: bool,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        let palette = config.palette();
+        for panel in &self.panels {
+            let id = egui::Id::new(("custom layout", &panel.id));
+            let available = panel.dock.span(ctx.available_rect());
+            let size = panel.size.min((available - 64.0).max(0.0));
+            let padding = panel.style.padding.min(((size - 1.0) / 2.0).max(0.0) as u8) as i8;
+            if size <= 0.0 {
+                continue;
+            }
+            let background = panel
+                .style
+                .background
+                .map_or(palette.surface_container, |color| color.0);
+            let frame = egui::Frame::NONE.fill(background);
+            panel.dock.show(ctx, id, size, frame, false, |ui| {
+                let rect = ui.max_rect().shrink(f32::from(padding));
+                if !rect.is_positive() {
+                    return;
+                }
+                let horizontal = panel.dock.horizontal();
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                if let Some(foreground) = panel.style.foreground {
+                    ui.visuals_mut().override_text_color = Some(foreground.0);
+                }
+                ui.style_mut().override_font_id = Some(FontId::proportional(panel.style.font_size));
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(panel.style.spacing);
+                let scroll = if horizontal {
+                    ScrollArea::horizontal()
+                } else {
+                    ScrollArea::vertical()
+                };
+                let contents = if horizontal {
+                    egui::Layout::left_to_right(Align::Center)
+                } else {
+                    egui::Layout::top_down(Align::Center)
+                };
+                let along = |rect: egui::Rect| {
+                    if horizontal {
+                        rect.width()
+                    } else {
+                        rect.height()
+                    }
+                };
+                let measured_id = id.with("contents size");
+                scroll
+                    .auto_shrink([false, false])
+                    .show_viewport(&mut ui, |ui, viewport| {
+                        let measured = ctx.data_mut(|data| data.get_temp::<f32>(measured_id));
+                        let offset = measured.map_or(0.0, |measured| {
+                            panel
+                                .style
+                                .align
+                                .offset((along(viewport) - measured).max(0.0))
+                        });
+                        ui.with_layout(contents, |ui| {
+                            ui.add_space(offset);
+                            let widgets = ui.add_enabled_ui(enabled, |ui| {
+                                for (index, widget) in panel.widgets.iter().enumerate() {
+                                    ui.push_id(index, |ui| {
+                                        events.extend(widget.show(
+                                            ui,
+                                            documents,
+                                            config,
+                                            &panel.style,
+                                        ));
+                                    });
+                                }
+                            });
+                            let length = along(widgets.response.rect);
+                            if !matches!(panel.style.align, Alignment::Start)
+                                && measured != Some(length)
+                            {
+                                ctx.data_mut(|data| data.insert_temp(measured_id, length));
+                                ctx.request_repaint();
+                            }
+                        });
+                    });
+            });
+        }
+        events
+    }
+}
+
+impl Widget {
+    fn show(
+        &self,
+        ui: &mut Ui,
+        documents: &Documents,
+        config: &Config,
+        style: &PanelStyle,
+    ) -> Option<Event> {
+        match self {
+            Self::Tabs => editor::tab_items(
+                ui,
+                documents,
+                config,
+                style.foreground.map(|color| color.0),
+                style.accent.map(|color| color.0),
+            )
+            .map(|index| Event::SelectTab(documents.items[index].id)),
+            Self::Label { text, field } => {
+                let value = field.map_or_else(
+                    || text.clone(),
+                    |field| format!("{text}{}", field.value(documents.current())),
+                );
+                let label = egui::Label::new(value);
+                ui.add(if ui.layout().is_horizontal() {
+                    label.extend()
+                } else {
+                    label.truncate()
+                });
+                None
+            }
+            Self::Button {
+                text,
+                icon,
+                tooltip,
+                action,
+                ..
+            } => button(ui, text, icon.as_deref(), tooltip.as_deref(), style)
+                .then(|| action.clone())
+                .flatten()
+                .map(Event::Command),
+            Self::Menu { text, icon, items } => {
+                let mut selected = None;
+                let trigger = styled_button(text, icon.as_deref(), style);
+                egui::menu::menu_custom_button(ui, trigger, |ui| {
+                    for item in items {
+                        if button(
+                            ui,
+                            &item.text,
+                            item.icon.as_deref(),
+                            item.tooltip.as_deref(),
+                            style,
+                        ) {
+                            selected = item.action.clone().map(Event::Command);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                selected
+            }
+            Self::Separator => {
+                ui.separator();
+                None
+            }
+            Self::Space { size } => {
+                ui.add_space(*size);
+                None
+            }
+        }
+    }
+}
+
+fn caption(text: &str, icon: Option<&str>) -> String {
+    match icon.filter(|icon| !icon.is_empty()) {
+        Some(icon) => format!("{icon} {text}"),
+        None => text.to_owned(),
+    }
+}
+
+fn button(
+    ui: &mut Ui,
+    text: &str,
+    icon: Option<&str>,
+    tooltip: Option<&str>,
+    style: &PanelStyle,
+) -> bool {
+    let response = ui.add(styled_button(text, icon, style));
+    let response = match tooltip {
+        Some(tooltip) => response.on_hover_text(tooltip),
+        None => response,
+    };
+    response.clicked()
+}
+
+fn styled_button(text: &str, icon: Option<&str>, style: &PanelStyle) -> egui::Button<'static> {
+    let button = egui::Button::new(caption(text, icon)).corner_radius(style.rounding);
+    match style.button_background {
+        Some(color) => button.fill(color.0),
+        None => button,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], expected: &str) -> egui::Rect {
+        fn find(shape: &egui::Shape, expected: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == expected => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, expected)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, expected))
+            .unwrap_or_else(|| panic!("Widget with text {expected:?} was not painted"))
+    }
+
+    #[test]
+    fn example_layout_renders_docks_and_dispatches_widgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let bundled = include_str!("../config.toml");
+        let (default, example) = bundled.split_once("# [layout]\n").unwrap();
+        let example = example
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, default).unwrap();
+        assert!(Config::load(&path).unwrap().0.layout.is_none());
+        fs::write(
+            path.with_file_name("layout.toml"),
+            format!("[layout]\n{example}"),
+        )
+        .unwrap();
+        let (config, _) = Config::load(&path).unwrap();
+        let layout = config.layout.as_ref().unwrap();
+        assert!(matches!(layout.terminal.unwrap().dock, Dock::Bottom));
+
+        let ctx = egui::Context::default();
+        let mut documents = Documents::default();
+        documents.create();
+        documents.active = 0;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 460.0));
+        let frame = |input: Vec<egui::Event>, enabled| {
+            let mut events = Vec::new();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: input,
+                    ..Default::default()
+                },
+                |ctx| {
+                    events = layout.show(ctx, &documents, &config, enabled);
+                    assert_eq!(ctx.available_rect().left(), 168.0);
+                    assert_eq!(ctx.available_rect().top(), 44.0);
+                    assert_eq!(ctx.available_rect().bottom(), 430.0);
+                },
+            );
+            (output.shapes, events)
+        };
+        let click = |position, enabled| {
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(
+                vec![egui::Event::PointerMoved(position), pointer(true)],
+                enabled,
+            );
+            frame(vec![pointer(false)], enabled)
+        };
+        frame(Vec::new(), true);
+        let (shapes, _) = frame(Vec::new(), true);
+        let new_button = text_rect(&shapes, "+ New").center();
+        let second_tab = text_rect(&shapes, &documents.items[1].name()).center();
+        assert!(text_rect(&shapes, "Col 1").right() > 590.0);
+        let (_, events) = click(new_button, true);
+        assert!(matches!(events.as_slice(), [Event::Command(Command::New)]));
+        let (_, events) = click(second_tab, true);
+        assert!(matches!(events.as_slice(), [Event::SelectTab(1)]));
+        let (_, events) = click(new_button, false);
+        assert!(events.is_empty());
+        frame(Vec::new(), true);
+        click(text_rect(&shapes, "File").center(), true);
+        let (menu, _) = frame(Vec::new(), true);
+        let (_, events) = click(text_rect(&menu, "Save all").center(), true);
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Command(Command::SaveAll)]
+        ));
+    }
+
+    #[test]
+    fn layout_config_checks_panel_ids_and_command_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let panel = r#"
+[[layout.panels]]
+id = "files"
+dock = "left"
+size = 120
+widgets = [{ kind = "button", text = "Open", command = "synth open 'notes with spaces.md'" }]
+"#;
+        fs::write(&path, panel).unwrap();
+        let config = Config::load(&path).unwrap().0;
+        let widgets = &config.layout.unwrap().panels.remove(0).widgets;
+        assert!(
+            matches!(&widgets[0], Widget::Button { action: Some(Command::Open(file)), .. }
+            if Path::new(file) == dir.path().join("notes with spaces.md"))
+        );
+        fs::write(&path, panel.repeat(2)).unwrap();
+        assert!(
+            Config::load(&path)
+                .err()
+                .unwrap()
+                .contains("unique, nonempty id")
+        );
+        fs::write(&path, panel.replace("synth open", "unknown open")).unwrap();
+        let error = Config::load(&path).err().unwrap();
+        assert!(error.contains("layout panel \"files\", widget 1"));
+        assert!(error.contains("built-in command"));
+
+        let layout_path = path.with_file_name("layout.toml");
+        fs::write(&path, "").unwrap();
+        fs::write(&layout_path, panel.replace("size = 120", "size = 12")).unwrap();
+        assert!(
+            Config::load(&path)
+                .err()
+                .unwrap()
+                .contains("layout.toml: layout panel")
+        );
+        fs::write(&path, panel).unwrap();
+        assert!(
+            Config::load(&path)
+                .err()
+                .unwrap()
+                .contains("one layout active at a time")
+        );
+    }
+}

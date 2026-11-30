@@ -112,3 +112,73 @@ width_scale = 1.0
 appearance = "glow" # glow, ribbon, solid
 direction = "out"
 style = "cubic"
+
+# Custom layout. Uncomment from [layout] down to enable this example.
+# You can also put the uncommented block in layout.toml next to config.toml.
+# Define the layout in one of these files. Synth reloads both on save.
+# The presence of [layout] replaces the built-in tabs and status bar.
+# Tab size and text length still use the [interface] settings above.
+# The editor fills the remaining space. Each panel docks against the space
+# left by the preceding panels. An empty [layout] starts with no panels.
+# Docks: top, bottom, left, right. Size is in egui points. Top/bottom use
+# 24–200 points of height. Left/right use 48–500 points of width.
+# Panel widgets are ordered. Use "tabs", "button", "menu", "label",
+# "separator", or "space" (with size). Buttons and menu items run synth commands.
+# A label can show a field: document, path, encoding, line_ending, lines,
+# line, column, or dirty. Its optional text goes before the field value.
+# Panel style keys: align ("start", "center", "end"), padding, spacing,
+# rounding, font_size, background, foreground, accent, button_background.
+# Colors use "#RRGGBB". Omit colors to use the active theme.
+#
+# [layout]
+#
+# [[layout.panels]]
+# id = "toolbar"
+# dock = "top"
+# size = 44
+# style = { padding = 8, spacing = 8, background = "#211B2A", foreground = "#F4EEF4", button_background = "#392E46" }
+# widgets = [
+#   { kind = "menu", text = "File", items = [
+#     { text = "New tab", command = "synth new" },
+#     { text = "Save all", command = "synth saveall" },
+#     { text = "Close tab", command = "synth close" },
+#     { text = "Edit config", command = "synth config edit" },
+#   ] },
+#   { kind = "button", text = "New", icon = "+", command = "synth new", tooltip = "Create a document" },
+#   { kind = "button", text = "Save", command = "synth save" },
+#   { kind = "button", text = "Terminal", icon = ">_", command = "synth terminal toggle" },
+# ]
+#
+# [[layout.panels]]
+# id = "documents"
+# dock = "left"
+# size = 168
+# widgets = [{ kind = "tabs" }]
+#
+# [[layout.panels]]
+# id = "status"
+# dock = "bottom"
+# size = 30
+# style = { align = "end" }
+# widgets = [
+#   { kind = "label", field = "document" },
+#   { kind = "label", field = "dirty" },
+#   { kind = "separator" },
+#   { kind = "label", field = "encoding" },
+#   { kind = "label", field = "line_ending" },
+#   { kind = "label", text = "Ln ", field = "line" },
+#   { kind = "label", text = "Col ", field = "column" },
+# ]
+#
+# [layout.terminal]
+# dock = "bottom"
+# fraction = 0.33
+#
+# [layout.tabs]
+# active_background = "#392E46"
+# active_foreground = "#F4EEF4"
+# dirty_marker = "*"
+#
+# [layout.tabs.icons]
+# default = "—"
+# extensions = { rs = "<>", toml = "{}", json = "{}", md = "#" }
