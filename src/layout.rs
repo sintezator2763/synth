@@ -574,8 +574,10 @@ mod tests {
     fn example_layout_renders_docks_and_dispatches_widgets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let bundled = include_str!("../config.toml");
-        let (default, example) = bundled.split_once("# [layout]\n").unwrap();
+        let bundled = include_str!("../config.toml").replace("\r\n", "\n");
+        let (default, example) = bundled
+            .split_once("# [layout]\n")
+            .expect("bundled config must contain the commented layout example");
         let example = example
             .lines()
             .map(|line| line.strip_prefix("# ").unwrap_or(line))
