@@ -1658,6 +1658,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("picked.js");
         std::fs::write(&file, "let picked = true;").unwrap();
+        let expected = file.canonicalize().unwrap();
+        #[cfg(unix)]
+        let file = {
+            let alias = directory.path().join("picked-alias.js");
+            std::os::unix::fs::symlink(&file, &alias).unwrap();
+            alias
+        };
         let installation = directory.path().join("test-synth");
         let settings = directory.path().join("config.toml");
         std::fs::write(&settings, "[editor]\nrecover_unsaved_documents = false\n").unwrap();
@@ -1690,7 +1697,7 @@ mod tests {
             assert!(app.open_dialog.is_none());
             assert_eq!(
                 app.documents.current().path.as_deref(),
-                Some(file.as_path())
+                Some(expected.as_path())
             );
         });
     }

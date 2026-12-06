@@ -944,18 +944,18 @@ mod tests {
         );
         check(&template["cursor_trail"], config.cursor_trail, &[]);
 
-        let example = DEFAULT_CONFIG
-            .split_once("# mode = ")
-            .unwrap()
-            .1
-            .split_once("\n\n# Compatibility")
-            .unwrap()
-            .0;
-        let example = format!("mode = {example}")
-            .lines()
-            .map(|line| line.strip_prefix("# ").unwrap_or(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let theme_example = |source: &str| {
+            source
+                .lines()
+                .skip_while(|line| !line.starts_with("# mode = "))
+                .take_while(|line| !line.starts_with("# Compatibility"))
+                .filter_map(|line| line.strip_prefix("# "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let example = theme_example(DEFAULT_CONFIG);
+        let windows_config = DEFAULT_CONFIG.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert_eq!(example, theme_example(&windows_config));
         let parsed: ThemeFile = toml::from_str(&example).unwrap();
         let example: toml::Value = toml::from_str(&example).unwrap();
         check(
