@@ -12,23 +12,23 @@ wrap_lines = true
 recover_unsaved_documents = true
 
 [interface]
-show_tabs = true
+show_tabs = false
 show_line_numbers = true
-show_line_number_divider = true
+show_line_number_divider = false
 syntax_highlighting = true
 show_status_bar = true
 status_bar_height = 26.0
 status_bar_font_size = 12.0
 show_file_icons = true
-file_icon_size = 36.0 # Explorer and tabs, 14–36 pt
+file_icon_size = 14.0 # Explorer and tabs, 14–36 pt
 show_tab_close_button = false # Right-click still offers Close tab
-enable_search_and_replace = false
+enable_search_and_replace = true
 show_external_file_changes = true
 tab_height = 36.0
 tab_max_chars = 28
 tab_font_size = 12.0
 tab_min_width = 96.0
-editor_padding = 18
+editor_padding = 0
 
 [terminal]
 side = "right" # right, left, bottom; [layout.terminal] overrides this
@@ -44,7 +44,7 @@ args = []
 activity = false
 explorer = false
 explorer_width = 248.0 # Starting width, 140–640 pt
-explorer_resizable = false # Drag the Explorer edge
+explorer_resizable = true # Drag the Explorer edge
 outline = false
 source_control = false
 timeline = false
@@ -58,7 +58,7 @@ diagnostic_status = false # JSON/TOML syntax check
 output = false
 git_branch = false # Reads Git only on demand
 indentation = false
-language = false
+language = true
 quick_open = false # Ctrl+P, scans only while the picker is open
 command_palette = false # Ctrl+Shift+P
 bottom_panel_height = 156.0 # Starting height, 72–640 pt
@@ -81,13 +81,13 @@ Enter = "synth search next"
 "Ctrl+Shift+Plus" = ["synth terminal zoom in", "synth zoom in"]
 "Ctrl+Minus" = ["synth terminal zoom out", "synth zoom out"]
 "Ctrl+0" = ["synth terminal zoom reset", "synth zoom reset"]
-# "Ctrl+S" = "synth save"
-# "Ctrl+Shift+S" = "synth saveall"
-# "Ctrl+N" = "synth new"
+"Ctrl+S" = "synth save"
+"Ctrl+Shift+S" = "synth saveall"
+"Ctrl+N" = "synth new"
 
 # Directions: in, out, in_out, out_in. Styles include linear, quadratic, cubic, bounce.
 [animations]
-enabled = false
+enabled = true
 
 [animations.terminal]
 open_ms = 180
@@ -111,35 +111,13 @@ direction = "out"
 style = "linear"
 
 [cursor_trail]
-target = "none" # none, editor, terminal, both
+target = "both" # none, editor, terminal, both
 delay_ms = 65
 decay_seconds = [0.10, 0.40]
 start_threshold_cells = [2.0, 2.0]
 color = "auto" # auto or a hex color
-opacity = 0.62
+opacity = 1
 width_scale = 1.0
-appearance = "glow" # glow, ribbon, solid
+appearance = "solid" # glow, ribbon, solid
 direction = "out"
 style = "cubic"
-
-# Optional theme.toml template; the generated theme file documents the color roles.
-# mode = "dark"
-# [palette]
-# primary = "#DE916D"
-# secondary = "#ADBE91"
-# tertiary = "#DEB883"
-# outline = "#9C978C"
-# primary_container = "#55453B"
-# secondary_container = "#34332F"
-# on_secondary_container = "#F3E9D7"
-# surface = "#222322"
-# on_surface = "#E8DFCE"
-# on_surface_variant = "#B7AEA1"
-# surface_container_lowest = "#1C1D1C"
-# surface_container_low = "#2A2B29"
-# surface_container = "#292927"
-# surface_container_high = "#292927"
-# surface_container_highest = "#2E2D2B"
-# error = "#F28B82"
-
-# Compatibility keys are accepted, but prefer the names above.

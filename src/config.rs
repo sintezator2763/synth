@@ -1017,22 +1017,19 @@ mod tests {
         );
         check(&template["cursor_trail"], config.cursor_trail, &[]);
 
-        let theme_example = |source: &str| {
-            source
-                .lines()
-                .skip_while(|line| !line.starts_with("# mode = "))
-                .take_while(|line| !line.starts_with("# Compatibility"))
-                .filter_map(|line| line.strip_prefix("# "))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let example = theme_example(DEFAULT_CONFIG);
-        let windows_config = DEFAULT_CONFIG.replace("\r\n", "\n").replace('\n', "\r\n");
-        assert_eq!(example, theme_example(&windows_config));
-        let parsed: ThemeFile = toml::from_str(&example).unwrap();
-        let example: toml::Value = toml::from_str(&example).unwrap();
+        check(&template["workspace"], config.workspace, &[]);
+
+        let theme_template = include_str!("../theme.toml");
+        let theme: ThemeFile = toml::from_str(theme_template).unwrap();
+        assert_eq!(
+            serde_json::to_value(&theme.palette).unwrap()["primary"],
+            "#DE916D"
+        );
+        let inventory = theme_template.replace("# error =", "error =");
+        let parsed: ThemeFile = toml::from_str(&inventory).unwrap();
+        let inventory: toml::Value = toml::from_str(&inventory).unwrap();
         check(
-            &example["palette"],
+            &inventory["palette"],
             &parsed.palette,
             &[
                 "decoration_accent_1",
@@ -1040,12 +1037,6 @@ mod tests {
                 "decoration_accent_3",
             ],
         );
-        let stock: ThemeFile = toml::from_str(include_str!("../theme.toml")).unwrap();
-        assert!(parsed.mode == stock.mode);
-        let mut actual = serde_json::to_value(&parsed.palette).unwrap();
-        actual["error"] = serde_json::Value::Null;
-        assert_eq!(actual, serde_json::to_value(stock.palette).unwrap());
-        assert_eq!(actual["primary"], "#DE916D");
     }
 
     #[test]
@@ -1147,19 +1138,25 @@ mod tests {
     }
 
     #[test]
-    fn example_uses_default_shortcut_and_panel() {
+    fn bundled_config_uses_default_preferences_and_shortcuts() {
         let config = Config::parse(include_str!("../config.toml")).unwrap();
         assert!(matches!(config.terminal.side, Side::Right));
         assert!(matches!(
             config.terminal.command_target,
             CommandTarget::Window
         ));
-        assert!(!config.animations.enabled);
-        assert_eq!(config.cursor_trail.target, cursor_trail::Target::None);
+        assert!(config.animations.enabled);
+        assert_eq!(config.cursor_trail.target, cursor_trail::Target::Both);
         assert!(config.editor.wrap_lines);
         assert!(config.editor.recover_unsaved_documents);
-        assert!(!config.interface.enable_search_and_replace);
-        assert!(config.interface.show_tabs);
+        assert!(config.interface.enable_search_and_replace);
+        assert!(!config.interface.show_tabs);
+        assert!(!config.interface.show_line_number_divider);
+        assert_eq!(config.interface.file_icon_size, 14.0);
+        assert_eq!(config.interface.editor_padding, 0);
+        assert!(config.workspace.explorer_resizable);
+        assert!(!config.workspace.explorer);
+        assert!(config.workspace.language);
         assert!(config.interface.show_line_numbers);
         assert!(config.interface.syntax_highlighting);
         assert!(config.interface.show_status_bar);
@@ -1173,6 +1170,20 @@ mod tests {
         assert!(bindings.iter().any(|(shortcut, command)| *shortcut
             == egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Escape)
             && matches!(command, ShortcutAction::Synth(Command::HideTerminal))));
+        for (modifiers, key, expected) in [
+            (egui::Modifiers::CTRL, egui::Key::S, Command::Save),
+            (
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::S,
+                Command::SaveAll,
+            ),
+            (egui::Modifiers::CTRL, egui::Key::N, Command::New),
+        ] {
+            assert!(bindings.iter().any(|(shortcut, command)| {
+                *shortcut == egui::KeyboardShortcut::new(modifiers, key)
+                    && matches!(command, ShortcutAction::Synth(command) if std::mem::discriminant(command) == std::mem::discriminant(&expected))
+            }));
+        }
     }
 
     #[test]
@@ -1192,7 +1203,7 @@ mod tests {
             fs::read_to_string(&theme).unwrap(),
             include_str!("../theme.toml")
         );
-        assert_eq!(Config::load(&path).unwrap().1.len(), 21);
+        assert_eq!(Config::load(&path).unwrap().1.len(), 24);
 
         let custom_theme = "mode = 'light'";
         fs::write(&theme, custom_theme).unwrap();

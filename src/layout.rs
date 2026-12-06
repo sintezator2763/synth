@@ -734,7 +734,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         let layout_path = path.with_file_name("layout.toml");
-        let template = crate::config::DEFAULT_CONFIG;
         let mut combined = String::new();
         for &(feature, key) in Feature::ALL {
             if feature == Feature::Completion {
@@ -759,11 +758,7 @@ mod tests {
         let documents = Documents::default();
         for &(feature, key) in Feature::ALL {
             for active in [false, true] {
-                fs::write(
-                    &path,
-                    template.replace(&format!("{key} = false"), &format!("{key} = {active}")),
-                )
-                .unwrap();
+                fs::write(&path, format!("[workspace]\n{key} = {active}\n")).unwrap();
                 let (mut config, _) = Config::load(&path).unwrap();
                 config.interface.show_status_bar = false;
                 for &(other, _) in Feature::ALL {
