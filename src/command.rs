@@ -59,8 +59,59 @@ impl Zoom {
 use crate::document::{Encoding, LineEnding};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ExplorerAction {
+    Root(OsString),
+    FileFolder,
+    Refresh,
+    Expand(OsString),
+    Collapse(OsString),
+    Open(OsString),
+    List,
+}
+
+macro_rules! command_choices {
+    ($name:ident, $expected:literal, $($word:literal => $variant:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            fn parse(value: &str) -> Result<Self, String> {
+                match value {
+                    $($word => Ok(Self::$variant),)+
+                    _ => Err($expected.into()),
+                }
+            }
+        }
+    };
+}
+
+command_choices!(ActivityView, "Expected explorer, outline, source-control or timeline",
+    "explorer" => Explorer, "outline" => Outline,
+    "source-control" => SourceControl, "timeline" => Timeline,
+);
+command_choices!(PanelView, "Expected problems, output or terminal",
+    "problems" => Problems, "output" => Output, "terminal" => Terminal,
+);
+command_choices!(GitQuery, "Expected status, timeline or branch",
+    "status" => Status, "timeline" => Timeline, "branch" => Branch,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompletionAction {
+    Start,
+    List,
+    Next,
+    Previous,
+    Accept(Option<usize>),
+    Cancel,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Open(OsString),
+    OpenDialog,
     New,
     Save,
     SaveAs(OsString),
@@ -88,14 +139,23 @@ pub enum Command {
     ToggleFocus,
     ConfigPath,
     ConfigCheck,
+    ConfigDefaults,
     ConfigReload,
     SaveAll,
     SelectTab(usize),
+    FocusTab(usize),
     Reopen,
     DuplicateLine,
     MoveLine(bool),
     Indent(bool),
     Format,
+    Explorer(ExplorerAction),
+    Activity(ActivityView),
+    Panel(PanelView),
+    GitRefresh(GitQuery),
+    GitShow(GitQuery),
+    ClearOutput,
+    Complete(CompletionAction),
     RestartTerminal,
     ConfigEdit,
     Split(bool),
@@ -117,6 +177,7 @@ pub fn help() -> String {
             &[
                 ("new", "Create an untitled document"),
                 ("open PATH", "Open a file or switch to it"),
+                ("open-dialog", "Choose a file using the system file picker"),
                 (
                     "open --encoding E PATH",
                     "Open a file with an explicit encoding",
@@ -143,6 +204,7 @@ pub fn help() -> String {
                 ("tab next", "Switch to the next tab"),
                 ("tab prev", "Switch to the previous tab"),
                 ("tab NUMBER", "Switch to a tab by its one-based number"),
+                ("tab focus NUMBER", "Switch to a tab and focus its editor"),
                 ("split right", "Split the active pane side by side"),
                 ("split down", "Split the active pane top and bottom"),
                 ("split close", "Close the active pane"),
@@ -183,11 +245,67 @@ pub fn help() -> String {
             ],
         ),
         (
+            "WORKSPACE",
+            &[
+                (
+                    "explorer root PATH",
+                    "Choose an Explorer root and read its first level",
+                ),
+                (
+                    "explorer file-folder",
+                    "Use the active file’s folder as the Explorer root",
+                ),
+                (
+                    "explorer refresh",
+                    "Reread the root and close expanded folders",
+                ),
+                (
+                    "explorer expand PATH",
+                    "Read a visible folder, with PATH relative to the root or absolute",
+                ),
+                (
+                    "explorer collapse PATH",
+                    "Close a visible folder and its descendants",
+                ),
+                ("explorer open PATH", "Open a visible file in the editor"),
+                ("explorer list", "Print the visible Explorer tree"),
+                (
+                    "activity VIEW",
+                    "Select explorer, outline, source-control or timeline",
+                ),
+                ("panel VIEW", "Select problems, output or terminal"),
+                (
+                    "git refresh VIEW",
+                    "Read status, timeline or branch in the background",
+                ),
+                (
+                    "git show VIEW",
+                    "Print the last result of git refresh for the current target",
+                ),
+                ("output clear", "Clear the Synth Output history"),
+                ("complete", "Suggest words from the active document"),
+                (
+                    "complete list",
+                    "Print the current suggestions with their numbers",
+                ),
+                ("complete next|prev", "Move through the suggestions"),
+                (
+                    "complete accept [NUMBER]",
+                    "Insert the selected or numbered suggestion",
+                ),
+                ("complete cancel", "Dismiss the suggestions"),
+            ],
+        ),
+        (
             "CONFIGURATION",
             &[
                 ("config path", "Print the configuration path"),
                 ("config edit", "Open config.toml in the editor"),
                 ("config check", "Validate the configuration"),
+                (
+                    "config defaults",
+                    "Print the full bundled config.toml template",
+                ),
                 ("config reload", "Reload configuration from disk"),
             ],
         ),
@@ -211,7 +329,7 @@ pub fn help() -> String {
         output.push_str(title);
         output.push('\n');
         for &(command, description) in commands {
-            writeln!(output, "  {command:<22}  {description}").unwrap();
+            writeln!(output, "  {command:<26}  {description}").unwrap();
         }
         output.push('\n');
     }
@@ -231,6 +349,7 @@ impl Command {
             }
             (2.., "open", "--encoding") => Err("Expected open --encoding ENCODING PATH".into()),
             (2.., "open", _) => path_argument(directory, &args[1..]).map(Self::Open),
+            (1, "open-dialog", _) => Ok(Self::OpenDialog),
             (1, "new", _) => Ok(Self::New),
             (1, "save", _) => Ok(Self::Save),
             (1, "reload", _) => Ok(Self::Reload),
@@ -270,16 +389,54 @@ impl Command {
             (2, "focus", "toggle") => Ok(Self::ToggleFocus),
             (2, "config", "path") => Ok(Self::ConfigPath),
             (2, "config", "check") => Ok(Self::ConfigCheck),
+            (2, "config", "defaults") => Ok(Self::ConfigDefaults),
             (2, "config", "reload") => Ok(Self::ConfigReload),
             (1, "saveall", _) => Ok(Self::SaveAll),
             (1, "reopen", _) => Ok(Self::Reopen),
             (1, "format", _) => Ok(Self::Format),
+            (3.., "explorer", "root") => path_argument(directory, &args[2..])
+                .map(|path| Self::Explorer(ExplorerAction::Root(path))),
+            (2, "explorer", "file-folder") => Ok(Self::Explorer(ExplorerAction::FileFolder)),
+            (2, "explorer", "refresh") => Ok(Self::Explorer(ExplorerAction::Refresh)),
+            (2, "explorer", "list") => Ok(Self::Explorer(ExplorerAction::List)),
+            (3.., "explorer", operation @ ("expand" | "collapse" | "open")) => {
+                let path = args[2..].join(OsStr::new(" "));
+                if path.is_empty() {
+                    return Err("Expected an Explorer path".into());
+                }
+                Ok(Self::Explorer(match operation {
+                    "expand" => ExplorerAction::Expand(path),
+                    "collapse" => ExplorerAction::Collapse(path),
+                    _ => ExplorerAction::Open(path),
+                }))
+            }
+            (2, "activity", value) => ActivityView::parse(value).map(Self::Activity),
+            (2, "panel", value) => PanelView::parse(value).map(Self::Panel),
+            (3, "git", "refresh") => GitQuery::parse(word(2)).map(Self::GitRefresh),
+            (3, "git", "show") => GitQuery::parse(word(2)).map(Self::GitShow),
+            (2, "output", "clear") => Ok(Self::ClearOutput),
+            (1, "complete", _) => Ok(Self::Complete(CompletionAction::Start)),
+            (2, "complete", "list") => Ok(Self::Complete(CompletionAction::List)),
+            (2, "complete", "next") => Ok(Self::Complete(CompletionAction::Next)),
+            (2, "complete", "prev") => Ok(Self::Complete(CompletionAction::Previous)),
+            (2, "complete", "cancel") => Ok(Self::Complete(CompletionAction::Cancel)),
+            (2, "complete", "accept") => Ok(Self::Complete(CompletionAction::Accept(None))),
+            (3, "complete", "accept") => word(2)
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(|n| Self::Complete(CompletionAction::Accept(Some(n))))
+                .ok_or_else(|| "Expected a positive suggestion number".into()),
             (1, "indent", _) => Ok(Self::Indent(true)),
             (1, "unindent", _) => Ok(Self::Indent(false)),
             (2, "duplicate", "line") => Ok(Self::DuplicateLine),
             (3, "line", "move") if matches!(word(2), "up" | "down") => {
                 Ok(Self::MoveLine(word(2) == "down"))
             }
+            (3, "tab", "focus") => word(2)
+                .parse()
+                .map(Self::FocusTab)
+                .map_err(|_| "Expected a tab number".into()),
             (2, "tab", number) => number
                 .parse()
                 .map(Self::SelectTab)
@@ -657,6 +814,8 @@ mod tests {
             "find -- next",
             "terminal image PATH",
             "config check",
+            "config defaults",
+            "complete",
             "-h, --help",
         ] {
             assert!(
@@ -669,9 +828,9 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("  "))
             .collect::<Vec<_>>();
-        assert_eq!(rows.len(), 50);
+        assert_eq!(rows.len(), 70);
         for row in rows {
-            assert_eq!(&row[24..26], "  ");
+            assert_eq!(&row[28..30], "  ");
         }
     }
 
@@ -690,6 +849,19 @@ mod tests {
         for invalid in ["0", "8:0", "8:", "8:3:2"] {
             assert!(parse(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn open_dialog_is_distinct_from_opening_a_path() {
+        let directory = Path::new("documents");
+        assert!(matches!(
+            Command::parse(&["open-dialog".into()], directory),
+            Ok(Command::OpenDialog)
+        ));
+        assert!(matches!(
+            Command::parse(&["open".into(), "open-dialog".into()], directory),
+            Ok(Command::Open(path)) if path == directory.join("open-dialog").into_os_string()
+        ));
     }
 
     #[test]

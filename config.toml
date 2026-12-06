@@ -1,62 +1,78 @@
-# Save this file to apply changes. The shell and its arguments apply to the next terminal session.
-
-# To import a theme, replace theme.toml beside this file.
+# Synth configuration. Save to reload. Use synth config check to validate and synth config defaults to print this template.
+# Values below are the shipped defaults. Where an omitted key behaves differently, its comment gives that value.
+# Replace theme.toml beside this file to import a theme. Put a custom [layout] here or in the adjacent layout.toml.
 
 [editor]
-font_size = 16.0
-tab_size = 4
-insert_spaces = false # insert a tab character when false
-auto_indent = false # carry leading whitespace onto the next line
-# formatter = "rustfmt --emit stdout" # reads and writes UTF-8 via stdin/stdout
-wrap_lines = true # wrap to the editor width, false enables horizontal scrolling
-recover_unsaved_documents = true # keep local drafts of unsaved edits and offer recovery after a crash
+font_size = 16.0 # Text size in egui points, 8 to 48.
+tab_size = 4 # Columns per indentation level, integer 1 to 16.
+insert_spaces = false # Insert a tab character when false, spaces when true.
+auto_indent = false # Carry leading whitespace onto the next line.
+# formatter = "rustfmt --emit stdout" # Default unset. Explicit synth format runs this command with UTF-8 stdin and stdout.
+wrap_lines = true # Wrap to the editor width. False enables horizontal scrolling.
+recover_unsaved_documents = true # Store unsaved drafts locally and offer recovery after an unexpected exit.
 
 [interface]
-show_tabs = true
-show_line_numbers = true
-show_line_number_divider = true
-syntax_highlighting = true
-show_status_bar = true
-status_bar_height = 26.0
-status_bar_font_size = 12.0
-show_file_icons = false
-enable_search_and_replace = false # enable the search and replace bar (Ctrl+F)
-show_external_file_changes = true # show a reload prompt when the active file changes on disk
-tab_height = 36.0
-tab_max_chars = 28
-tab_font_size = 12.0
-tab_min_width = 96.0
-editor_padding = 18
+show_tabs = true # Show built-in document tabs. Omitted key defaults to false.
+show_line_numbers = true # Show line numbers. Omitted key defaults to false.
+show_line_number_divider = true # Draw the separator next to the line numbers.
+syntax_highlighting = true # Highlight supported file types. Omitted key defaults to false.
+show_status_bar = true # Show the built-in status bar. Omitted key defaults to false.
+status_bar_height = 26.0 # Status bar height in egui points, 16 to 64.
+status_bar_font_size = 12.0 # Status text size in egui points, 8 to 24.
+show_file_icons = true # Show Seti icons in tabs and Explorer, or configured text icons in tabs.
+enable_search_and_replace = false # Enable synth search toggle and the Search action in the activity panel.
+show_external_file_changes = true # Offer to reload the active file when it changes on disk.
+tab_height = 36.0 # Tab height in egui points, 28 to 64.
+tab_max_chars = 28 # Maximum characters in tab names, integer 8 to 128.
+tab_font_size = 12.0 # Tab text size in egui points, 9 to 20.
+tab_min_width = 96.0 # Minimum tab width in egui points, 60 to 260.
+editor_padding = 18 # Editor margin in egui points, integer 0 to 64.
 
 [terminal]
-side = "right" # right, left
-width_fraction = 0.32 # fraction of the window, from 0.15 to 0.85
-command_target = "window" # window or shared, applies to the next terminal session
-font_size = 14.0
-# shell = "pwsh" # omit for the platform default
-args = [] # arguments for a custom shell
-# toggle_key = "Esc" # legacy shortcut, used when [keybinds] is absent
-# animation_ms = 180 # legacy duration, used when [animations.terminal] is absent
+side = "right" # Terminal dock when no layout terminal dock or Panels widget is active, right or left.
+width_fraction = 0.32 # Fraction along the terminal dock, 0.15 to 0.85. Omitted key defaults to 0.44.
+command_target = "window" # CLI commands from the terminal target this window or the shared instance, window or shared.
+font_size = 14.0 # Terminal text size in egui points, 8 to 48.
+# shell = "pwsh" # Default unset for the platform shell. Applies to the next terminal session.
+args = [] # Arguments for a custom shell, which must be set if this array is nonempty. Applies to the next session.
 
-# Run synth help for built-in commands. Other strings run in /bin/sh or Windows cmd.exe.
-# Commands run in the active file's directory, or Synth's startup directory for untitled files.
-# Shell commands run in the background. Redirect output to a file to see it.
-# Use shell: to run a pipeline or script that starts with synth.
-# Example for Linux: "Ctrl+F8" = "printf '%s\\n' hello > shortcut.log"
-# Example for Windows: "Ctrl+F8" = "echo hello > shortcut.log"
+# All workspace modules default to false, including when the table is absent. Set only the desired keys to true.
+# The built-in layout places the widgets as described below. A custom layout places them using the examples farther down.
+[workspace]
+activity = false # Left 108-point activity panel for enabled side views, editor search when enabled, and Settings.
+explorer = false # Left 248-point file tree. Choose an absolute folder or use the active file's folder. Refresh rereads the root.
+outline = false # Left 210-point outline for Markdown ATX headings, up to 512 headings in files up to 128 KiB.
+source_control = false # Left 248-point Git status for the selected folder or active file's repository, on Refresh Git.
+timeline = false # Left 220-point Git history for the active file, up to 40 commits on Refresh Git.
+split = false # Top 30-point toolbar menu for creating, focusing and closing editor splits.
+breadcrumbs = false # Top 30-point toolbar shows the active file's path components.
+completion = false # Caret popup from synth complete or Ctrl+Space. Up/Down select and Enter/Tab insert a local document word.
+minimap = false # Right 88-point overview of sampled text. Clicking or dragging jumps to a line in the active file.
+panel_tabs = false # Bottom 30-point switcher for enabled Problems and Output plus the built-in Terminal.
+problems = false # Bottom 156-point panel with the first JSON or TOML parser error in the active file, up to 128 KiB.
+diagnostic_status = false # Bottom 26-point status row shows the parser result for the same JSON and TOML files as Problems.
+output = false # Bottom 156-point history of up to 200 Synth command messages and errors since enabling.
+git_branch = false # Bottom 26-point status row with a button to read the current branch using Git on demand.
+indentation = false # Bottom 26-point status row shows the configured indentation method and width.
+language = false # Bottom 26-point status row identifies common languages by file extension.
+
+# Use synth help for the full built-in command list. An empty [keybinds] disables all Synth shortcuts.
+# Keys use Ctrl, Shift, Alt, Command or Cmd as modifiers. A list tries the first action available in the active view.
+# Other strings run in /bin/sh or Windows cmd.exe in the active file directory or startup directory. Use shell: to force shell syntax.
+# Shell shortcuts run in the background. Redirect output to a file to keep it. A shortcut runs only when triggered.
 [keybinds]
-"Ctrl+F" = "synth search toggle"
-# For a list, the first action available in the current view wins.
-Esc = ["synth dialog cancel", "synth search close", "synth terminal toggle-edit"]
-Enter = "synth search next" # only while the search field has focus
-"Ctrl+Shift+C" = "synth terminal copy" # only while the terminal has focus
-"Shift+Esc" = "synth terminal hide" # hide the panel even when the terminal has focus
-# Scale terminal text when it has focus, otherwise scale the whole interface.
-"Ctrl+Equals" = ["synth terminal zoom in", "synth zoom in"]
-"Ctrl+Plus" = ["synth terminal zoom in", "synth zoom in"]
-"Ctrl+Shift+Plus" = ["synth terminal zoom in", "synth zoom in"]
-"Ctrl+Minus" = ["synth terminal zoom out", "synth zoom out"]
-"Ctrl+0" = ["synth terminal zoom reset", "synth zoom reset"]
+"Ctrl+O" = "synth open-dialog" # Choose a file to open.
+"Ctrl+F" = "synth search toggle" # Toggle search when interface.enable_search_and_replace is true.
+"Ctrl+Space" = "synth complete" # Complete a word when workspace.completion is true and the editor has focus.
+Esc = ["synth dialog cancel", "synth search close", "synth terminal toggle-edit"] # Cancel, close search or toggle terminal.
+Enter = "synth search next" # Go to the next match while the search field has focus.
+"Ctrl+Shift+C" = "synth terminal copy" # Copy a selection while the terminal has focus.
+"Shift+Esc" = "synth terminal hide" # Hide the terminal even when it has focus.
+"Ctrl+Equals" = ["synth terminal zoom in", "synth zoom in"] # Zoom in on the terminal when focused, otherwise the interface.
+"Ctrl+Plus" = ["synth terminal zoom in", "synth zoom in"] # Zoom in using the plus key.
+"Ctrl+Shift+Plus" = ["synth terminal zoom in", "synth zoom in"] # Zoom in using shifted plus.
+"Ctrl+Minus" = ["synth terminal zoom out", "synth zoom out"] # Zoom out.
+"Ctrl+0" = ["synth terminal zoom reset", "synth zoom reset"] # Restore the default zoom.
 # "Ctrl+Alt+F" = "synth focus toggle"
 # "Ctrl+S" = "synth save"
 # "Ctrl+Shift+S" = "synth saveall"
@@ -69,49 +85,197 @@ Enter = "synth search next" # only while the search field has focus
 # "Ctrl+PageDown" = "synth tab next"
 # "Ctrl+PageUp" = "synth tab prev"
 # "Ctrl+Shift+R" = "synth config reload"
-# "Ctrl+Alt+W" = "synth wrap toggle" # switch wrapping for the active tab
-# "Ctrl+Alt+S" = "synth search toggle" # an alternative shortcut for the search bar
+# "Ctrl+Alt+W" = "synth wrap toggle"
+# "Ctrl+Alt+S" = "synth search toggle"
 
-# Panel animations. Cursor trails are controlled independently below.
-# direction: in, out, in_out, out_in
-# style: linear, sine, quadratic, cubic, quartic, quintic, exponential, circular, back, elastic, bounce
-# Older configs may use easing in place of direction.
-
+# Animation direction values are in, out, in_out, out_in.
+# Animation styles are linear, sine, quadratic, cubic, quartic, quintic, exponential, circular, back, elastic and bounce.
 [animations]
-enabled = false
+enabled = false # Animate panel and gutter transitions.
 
 [animations.terminal]
-open_ms = 180
-close_ms = 140
-direction = "out"
-style = "cubic"
+open_ms = 180 # Opening time, integer milliseconds from 0 to 65535.
+close_ms = 140 # Closing time, integer milliseconds from 0 to 65535.
+direction = "out" # Opening and closing animation direction.
+style = "cubic" # Terminal easing curve. Without this setting the curve is quadratic.
 
 [animations.tabs]
-duration_ms = 120
-direction = "out"
-style = "quadratic"
+duration_ms = 120 # Tab bar transition time, integer milliseconds from 0 to 65535.
+direction = "out" # Tab bar animation direction.
+style = "quadratic" # Tab bar easing curve.
 
 [animations.line_numbers]
-duration_ms = 120
-direction = "out"
-style = "quadratic"
+duration_ms = 120 # Gutter transition time, integer milliseconds from 0 to 65535.
+direction = "out" # Gutter animation direction.
+style = "quadratic" # Gutter easing curve.
 
 [animations.status_bar]
-duration_ms = 100
-direction = "out"
-style = "linear"
+duration_ms = 100 # Status bar transition time, integer milliseconds from 0 to 65535.
+direction = "out" # Status bar animation direction.
+style = "linear" # Status bar easing curve.
 
 [cursor_trail]
-target = "none" # none, editor, terminal, both
-delay_ms = 65 # how long the cursor must stay still before a move can leave a trail
-decay_seconds = [0.10, 0.40] # fade times for short and long jumps
-start_threshold_cells = [2.0, 2.0] # minimum move in columns or rows
-color = "auto" # cursor color, or a hex color such as "#77BFFF"
-opacity = 0.62 # 0 to 1
-width_scale = 1.0
-appearance = "glow" # glow, ribbon, solid
-direction = "out"
-style = "cubic"
+target = "none" # Cursor surfaces with trails, none, editor, terminal or both.
+delay_ms = 65 # Minimum pause before movement leaves a trail, integer milliseconds from 0 to 65535.
+decay_seconds = [0.10, 0.40] # Fade times for short and long jumps, ordered, 0.01 to 5 seconds each.
+start_threshold_cells = [2.0, 2.0] # Minimum column and row movement, 0 to 256 cells each.
+color = "auto" # Cursor color by default, or a hex color.
+opacity = 0.62 # Trail opacity, 0 to 1.
+width_scale = 1.0 # Trail width multiplier, 0.1 to 4.
+appearance = "glow" # Trail shape, glow, ribbon or solid.
+direction = "out" # Trail animation direction.
+style = "cubic" # Trail easing curve.
+
+# Theme example begins here. Copy just this block to theme.toml beside config.toml and uncomment it there.
+# Defaults use the selected dark/light mode; these are the stock dark values. Colors use "#RRGGBB".
+# mode = "dark" # Theme mode, dark or light. Required in theme.toml.
+# [palette]
+# primary = "#DE916D"                    # cursor, active indicators, keywords
+# secondary = "#ADBE91"                  # strings
+# tertiary = "#DEB883"                   # literals and types
+# outline = "#9C978C"                    # comments
+# primary_container = "#55453B"          # selection background
+# secondary_container = "#34332F"        # active tab background
+# on_secondary_container = "#F3E9D7"     # active tab text
+# surface = "#222322"                    # editor background
+# on_surface = "#E8DFCE"                 # standard text
+# on_surface_variant = "#B7AEA1"         # inactive tab text
+# surface_container_lowest = "#1C1D1C"   # terminal background
+# surface_container_low = "#2A2B29"      # current line
+# surface_container = "#292927"          # tab bar
+# surface_container_high = "#292927"     # status bar
+# surface_container_highest = "#2E2D2B"  # windows and popups
+# error = "#F28B82" # Error text, unset by default for automatic color.
+
+# Compatibility keys. Prefer theme.toml for theme settings and the canonical keys above in config.toml.
+# editor.theme is the fallback mode when theme.toml is absent (default dark, dark or light).
+# colors.dark and colors.light are optional fallback palette overrides using the same roles as [palette].
+# keybindings is the old table name for keybinds. Use only one. terminal.toggle_key applies when both tables are absent.
+# terminal.animation_ms sets both terminal durations when animations.terminal is absent. interface.tab_new_button is ignored.
+# Interface aliases: enable_tabs, enable_line_numbers, enable_syntax_highlighting and enable_status_bar map to the corresponding visibility keys.
+# Animation aliases: easing for direction in panel animations, ease_in/ease_out/ease_in_out/inout/ease_out_in/outin for directions.
+# Style aliases: quardic for quadratic and qubic for cubic.
+# Palette aliases: accent → primary, syntax_string → secondary, syntax_literal → tertiary, syntax_comment → outline.
+# selection_bg/selection → primary_container, tab_active_bg/active_tab_background → secondary_container.
+# tab_active_fg/tab_text_active → on_secondary_container, editor_bg/editor_background → surface.
+# text_fg/foreground → on_surface, tab_inactive_fg/tab_text_inactive → on_surface_variant.
+# terminal_bg/terminal_background → surface_container_lowest, current_line → surface_container_low.
+# tab_bar_bg/tabs_background → surface_container, status_bar_bg/status_background → surface_container_high.
+# surface_bg/muted_surface → surface_container_highest. decoration_accent_1–3 and window_dot_red/yellow/green are ignored.
+
+# Workspace commands. Use the same synth commands in the terminal, keybinds, and layout buttons or menus.
+# synth explorer root PATH chooses the root. synth explorer file-folder uses the active file’s folder.
+# synth explorer expand PATH, collapse PATH and open PATH act on visible paths relative to the root or absolute.
+# synth explorer list prints the visible tree. synth explorer refresh rereads the root and closes expanded folders.
+# synth activity explorer|outline|source-control|timeline selects an enabled side view with Activity present.
+# synth panel problems|output|terminal selects a bottom view with Panels present. synth terminal hide closes the terminal.
+# synth git refresh status|timeline|branch starts a read. synth git show VIEW prints the latest result for that target.
+# synth output clear clears Synth’s command history in the Output panel.
+# synth complete starts suggestions. synth complete list, next, prev, accept [NUMBER] and cancel manage the popup.
+# For example, an optional shortcut under [keybinds] is "Ctrl+Shift+E" = "synth activity explorer".
+# For example, a layout button is { kind = "button", text = "Refresh", command = "synth explorer refresh" }.
+
+# Workspace layout examples. In [workspace] above, change the matching false to true for each feature.
+# Completion follows the caret and needs only workspace.completion and a trigger such as the Ctrl+Space binding.
+# Copy whole [[layout.panels]] blocks into your active custom layout. IDs must be unique.
+# If starting a custom layout from scratch, add a tabs widget and status labels as shown below.
+# Place the Activity and Panels blocks before the views they control. With no switcher those views have their own docks.
+# Give Explorer, Outline, Source Control, Timeline, Minimap, Problems and Output one panel each.
+# The built-in terminal docks at the bottom with Panels. For a custom dock, use [layout.terminal] below.
+# Git views run fixed, read-only Git commands on request. Source Control ignores submodules; Timeline follows renames.
+# Explorer loads one folder at a time, skips symlinks, and limits each folder to 4096 entries and the tree to 8192 visible rows.
+# Completion looks for up to eight words near the caret in documents up to 128 KiB.
+# Problems and Diagnostic Status report the first parser error. The parser does not run builds or language servers.
+#
+# [[layout.panels]]
+# id = "activity"
+# dock = "left"
+# size = 108
+# widgets = [{ kind = "workspace", feature = "activity" }]
+#
+# [[layout.panels]]
+# id = "explorer"
+# dock = "left"
+# size = 248
+# widgets = [{ kind = "workspace", feature = "explorer" }]
+#
+# [[layout.panels]]
+# id = "outline"
+# dock = "left"
+# size = 210
+# widgets = [{ kind = "workspace", feature = "outline" }]
+#
+# [[layout.panels]]
+# id = "source-control"
+# dock = "left"
+# size = 248
+# widgets = [{ kind = "workspace", feature = "source_control" }]
+#
+# [[layout.panels]]
+# id = "timeline"
+# dock = "left"
+# size = 220
+# widgets = [{ kind = "workspace", feature = "timeline" }]
+#
+# [[layout.panels]]
+# id = "split"
+# dock = "top"
+# size = 30
+# widgets = [{ kind = "workspace", feature = "split" }]
+#
+# [[layout.panels]]
+# id = "breadcrumbs"
+# dock = "top"
+# size = 30
+# widgets = [{ kind = "workspace", feature = "breadcrumbs" }]
+#
+# [[layout.panels]]
+# id = "minimap"
+# dock = "right"
+# size = 88
+# widgets = [{ kind = "workspace", feature = "minimap" }]
+#
+# [[layout.panels]]
+# id = "panel-tabs"
+# dock = "bottom"
+# size = 30
+# widgets = [{ kind = "workspace", feature = "panel_tabs" }]
+#
+# [[layout.panels]]
+# id = "problems"
+# dock = "bottom"
+# size = 156
+# widgets = [{ kind = "workspace", feature = "problems" }]
+#
+# [[layout.panels]]
+# id = "output"
+# dock = "bottom"
+# size = 156
+# widgets = [{ kind = "workspace", feature = "output" }]
+#
+# [[layout.panels]]
+# id = "git-branch"
+# dock = "bottom"
+# size = 26
+# widgets = [{ kind = "workspace", feature = "git_branch" }]
+#
+# [[layout.panels]]
+# id = "diagnostic-status"
+# dock = "bottom"
+# size = 26
+# widgets = [{ kind = "workspace", feature = "diagnostic_status" }]
+#
+# [[layout.panels]]
+# id = "indentation"
+# dock = "bottom"
+# size = 26
+# widgets = [{ kind = "workspace", feature = "indentation" }]
+#
+# [[layout.panels]]
+# id = "language"
+# dock = "bottom"
+# size = 26
+# widgets = [{ kind = "workspace", feature = "language" }]
 
 # Custom layout. Uncomment from [layout] down to enable this example.
 # You can also put the uncommented block in layout.toml next to config.toml.
@@ -123,11 +287,19 @@ style = "cubic"
 # Docks: top, bottom, left, right. Size is in egui points. Top/bottom use
 # 24–200 points of height. Left/right use 48–500 points of width.
 # Panel widgets are ordered. Use "tabs", "button", "menu", "label",
-# "separator", or "space" (with size). Buttons and menu items run synth commands.
+# "separator", "space" (with size, default none, 0 to 500 points), or "workspace" (with feature).
+# Button and menu commands must start with synth. See synth help for the command list.
+# Label text defaults to empty when a field is present. Button and menu-item icon and tooltip default to unset.
+# Menu icon defaults to unset. A menu needs at least one named item.
+# Panels need unique, nonempty IDs. Tabs can be placed in any dock.
 # A label can show a field: document, path, encoding, line_ending, lines,
 # line, column, or dirty. Its optional text goes before the field value.
-# Panel style keys: align ("start", "center", "end"), padding, spacing,
-# rounding, font_size, background, foreground, accent, button_background.
+# style.align places widgets along the dock, default start, values start, center, end.
+# style.padding adds inner padding, default 6 points, must fit on both sides.
+# style.spacing sets the gap between widgets, default 6 points, 0 to 64.
+# style.rounding sets button corner radius, default 4 points, integer 0 to 255.
+# style.font_size sets the panel text size, default 13 points, 8 to 48.
+# style.background, foreground, accent, button_background override theme colors, default unset.
 # Colors use "#RRGGBB". Omit colors to use the active theme.
 #
 # [layout]
@@ -136,15 +308,17 @@ style = "cubic"
 # id = "toolbar"
 # dock = "top"
 # size = 44
-# style = { padding = 8, spacing = 8, background = "#211B2A", foreground = "#F4EEF4", button_background = "#392E46" }
+# style = { padding = 8, spacing = 8, rounding = 4, font_size = 13, background = "#211B2A", foreground = "#F4EEF4", accent = "#DE916D", button_background = "#392E46" }
 # widgets = [
 #   { kind = "menu", text = "File", items = [
 #     { text = "New tab", command = "synth new" },
+#     { text = "Open", command = "synth open-dialog" },
 #     { text = "Save all", command = "synth saveall" },
 #     { text = "Close tab", command = "synth close" },
 #     { text = "Edit config", command = "synth config edit" },
 #   ] },
 #   { kind = "button", text = "New", icon = "+", command = "synth new", tooltip = "Create a document" },
+#   { kind = "space", size = 8 },
 #   { kind = "button", text = "Save", command = "synth save" },
 #   { kind = "button", text = "Terminal", icon = ">_", command = "synth terminal toggle" },
 # ]
@@ -172,13 +346,13 @@ style = "cubic"
 #
 # [layout.terminal]
 # dock = "bottom"
-# fraction = 0.33
+# fraction = 0.33 # Window fraction, 0.15 to 0.85. Without a layout terminal dock, see [terminal].
 #
 # [layout.tabs]
-# active_background = "#392E46"
-# active_foreground = "#F4EEF4"
-# dirty_marker = "*"
+# active_background = "#392E46" # Active tab color, defaults to the theme.
+# active_foreground = "#F4EEF4" # Active tab text, defaults to the theme.
+# dirty_marker = "*" # Marks edited tabs, defaults to the built-in dot.
 #
 # [layout.tabs.icons]
-# default = "—"
-# extensions = { rs = "<>", toml = "{}", json = "{}", md = "#" }
+# default = "—" # Fallback text icon, default empty when this table exists. Omit the table for Seti.
+# extensions = { rs = "<>", toml = "{}", json = "{}", md = "#" } # Extension overrides, default empty, lowercase with no dot.

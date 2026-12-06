@@ -2,7 +2,7 @@ use std::{
     ffi::OsString,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, Write},
+    io::{self, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -202,6 +202,55 @@ impl Document {
             line_ends: vec![0],
             char_count: 0,
         }
+    }
+
+    pub fn read_path(
+        path: PathBuf,
+        encoding: Option<Encoding>,
+        canceled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Self, String> {
+        if !path.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        let (text, detected) = if let Some(canceled) = canceled {
+            let bytes =
+                read_file_in_chunks(&path, canceled).map_err(|error| file_error(&path, error))?;
+            decode_file(&path, encoding, bytes)?
+        } else {
+            read_file(&path, encoding)?
+        };
+        if canceled.is_some_and(|canceled| canceled()) {
+            return Err("File open canceled".into());
+        }
+        if let Some(encoding) = encoding
+            && !encoding.accepts(detected)
+        {
+            return Err(format!(
+                "{} uses {}, expected {}",
+                path.display(),
+                detected.label(),
+                encoding.label()
+            ));
+        }
+        let mut document = Self::empty(0);
+        document.text = text;
+        document.saved.clone_from(&document.text);
+        document.ending = LineEnding::detect(&document.text);
+        document.encoding = detected;
+        document.saved_encoding = detected;
+        document.text_changed();
+        document.path = Some(path);
+        Ok(document)
+    }
+
+    pub fn line_text(&self, index: usize) -> &str {
+        let start = self.byte_starts[index];
+        let end = self
+            .byte_starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        &self.text[start..end]
     }
 
     pub fn draft(&self) -> Draft {
@@ -654,6 +703,39 @@ fn file_error(path: &Path, error: io::Error) -> String {
 
 fn read_file(path: &Path, preferred: Option<Encoding>) -> Result<(String, Encoding), String> {
     let bytes = fs::read(path).map_err(|error| file_error(path, error))?;
+    decode_file(path, preferred, bytes)
+}
+
+fn read_file_in_chunks(path: &Path, canceled: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Expected a regular file"));
+    }
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 64 * 1024];
+    while !canceled() {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("File open canceled"))
+}
+
+fn decode_file(
+    path: &Path,
+    preferred: Option<Encoding>,
+    bytes: Vec<u8>,
+) -> Result<(String, Encoding), String> {
     let invalid = || format!("{}: invalid or unsupported text encoding", path.display());
     if bytes.starts_with(b"\xff\xfe\0\0") || bytes.starts_with(b"\0\0\xfe\xff") {
         return Err(invalid());
@@ -742,36 +824,35 @@ impl Documents {
 
     pub fn open_encoded(&mut self, path: &Path, encoding: Option<Encoding>) -> Reply {
         let path = fs::canonicalize(path).map_err(|error| file_error(path, error))?;
+        if self.select_path(&path) {
+            return Ok(format!("Opened {}", path.display()));
+        }
+        let document = Document::read_path(path, encoding, None)?;
+        self.open_prepared(document)
+    }
+
+    fn select_path(&mut self, path: &Path) -> bool {
         if let Some(index) = self
             .items
             .iter()
-            .position(|item| item.path.as_ref() == Some(&path))
+            .position(|item| item.path.as_deref() == Some(path))
         {
             self.active = index;
+            true
         } else {
-            if !path.is_file() {
-                return Err(format!("{} is not a regular file", path.display()));
-            }
-            let (text, detected) = read_file(&path, encoding)?;
-            if let Some(encoding) = encoding
-                && !encoding.accepts(detected)
-            {
-                return Err(format!(
-                    "{} uses {}, expected {}",
-                    path.display(),
-                    detected.label(),
-                    encoding.label()
-                ));
-            }
-            let mut document = Document::empty(self.next_id);
+            false
+        }
+    }
+
+    pub fn open_prepared(&mut self, mut document: Document) -> Reply {
+        let path = document
+            .path
+            .as_deref()
+            .expect("prepared document has a path");
+        let message = format!("Opened {}", path.display());
+        if !self.select_path(path) {
+            document.id = self.next_id;
             self.next_id += 1;
-            document.text = text;
-            document.saved.clone_from(&document.text);
-            document.ending = LineEnding::detect(&document.text);
-            document.encoding = detected;
-            document.saved_encoding = detected;
-            document.text_changed();
-            document.path = Some(path.clone());
             if self.current().id == 0
                 && self.current().path.is_none()
                 && !self.current().dirty()
@@ -783,7 +864,7 @@ impl Documents {
                 self.active = self.items.len() - 1;
             }
         }
-        Ok(format!("Opened {}", path.display()))
+        Ok(message)
     }
 
     pub fn restore_draft(&mut self, draft: Draft) {

@@ -27,6 +27,16 @@ enum TerminalEvent {
     Graphics(PendingTransfer, (usize, usize)),
 }
 
+const EVENTS_PER_FRAME: usize = 64;
+
+fn event_batch(events: &mpsc::Receiver<TerminalEvent>, ctx: &egui::Context) -> Vec<TerminalEvent> {
+    let batch: Vec<_> = events.try_iter().take(EVENTS_PER_FRAME).collect();
+    if batch.len() == EVENTS_PER_FRAME {
+        ctx.request_repaint();
+    }
+    batch
+}
+
 struct GraphicsEvents {
     packets: mpsc::Receiver<PendingTransfer>,
     awaiting_position: bool,
@@ -268,7 +278,7 @@ impl Terminal {
         foreground: Color32,
         background: Color32,
     ) -> bool {
-        for event in self.events.try_iter() {
+        for event in event_batch(&self.events, ctx) {
             let event = match event {
                 TerminalEvent::Terminal(event) => event,
                 TerminalEvent::Graphics(packet, (row, column)) => {
@@ -971,6 +981,40 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_event_batches_yield_to_the_ui_and_keep_event_order() {
+        let ctx = egui::Context::default();
+        let (sender, events) = mpsc::channel();
+        for index in 0..EVENTS_PER_FRAME + 1 {
+            sender
+                .send(TerminalEvent::Terminal(Event::PtyWrite(index.to_string())))
+                .unwrap();
+        }
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        assert!(!ctx.has_requested_repaint());
+
+        let batch = event_batch(&events, &ctx);
+        assert_eq!(batch.len(), EVENTS_PER_FRAME);
+        assert!(ctx.has_requested_repaint());
+        for (index, event) in batch.into_iter().enumerate() {
+            assert!(
+                matches!(event, TerminalEvent::Terminal(Event::PtyWrite(value))
+                if value == index.to_string())
+            );
+        }
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        let remaining = event_batch(&events, &ctx);
+        assert!(
+            matches!(&remaining[..], [TerminalEvent::Terminal(Event::PtyWrite(value))]
+            if value == &EVENTS_PER_FRAME.to_string())
+        );
+        assert!(!ctx.has_requested_repaint());
+    }
 
     #[test]
     fn printable_keys_use_input_characters() {

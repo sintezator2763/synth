@@ -12,6 +12,7 @@ use syntect::{
 };
 
 use crate::{
+    command::{Command, CompletionAction, Reply},
     config::{Config, Palette},
     cursor_trail::{Cursor, Target, Trail},
     document::{Document, Documents, LineEnding},
@@ -172,15 +173,272 @@ fn resize_tabs(job: &mut LayoutJob, width: usize, ui: &Ui) {
     job.sections = sections;
 }
 
+fn word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+struct Completion {
+    document: u64,
+    pane: u64,
+    revision: u64,
+    cursor: usize,
+    range: std::ops::Range<usize>,
+    words: Vec<String>,
+    selected: usize,
+}
+
+impl Completion {
+    fn matches(&self, document: &Document, pane: u64) -> bool {
+        (self.document, self.pane, self.revision, self.cursor)
+            == (document.id, pane, document.revision, document.cursor)
+            && document.selected_range.is_none()
+    }
+
+    fn from_document(document: &Document, pane: u64) -> Option<Self> {
+        if document.selected_range.is_some() || document.text.len() > 128 * 1024 {
+            return None;
+        }
+        let text = &document.text;
+        let byte = document.byte_at_char(document.cursor);
+        let before = text.floor_char_boundary(byte.saturating_sub(256));
+        let after = text.ceil_char_boundary((byte + 256).min(text.len()));
+        let left = text[before..byte]
+            .chars()
+            .rev()
+            .take_while(|&ch| word_char(ch))
+            .count();
+        let right = text[byte..after]
+            .chars()
+            .take_while(|&ch| word_char(ch))
+            .count();
+        if left == 0 || left + right > 64 {
+            return None;
+        }
+        let start = document.byte_at_char(document.cursor - left);
+        let end = document.byte_at_char(document.cursor + right);
+        let prefix = &text[start..byte];
+        let current = &text[start..end];
+        let lower = text.floor_char_boundary(byte.saturating_sub(32 * 1024));
+        let upper = text.ceil_char_boundary((byte + 32 * 1024).min(text.len()));
+        let snippet = &text[lower..upper];
+        let snippet = if upper == text.len() {
+            snippet
+        } else {
+            snippet
+                .rsplit_once(|ch| !word_char(ch))
+                .map_or("", |(before, _)| before)
+        };
+        let words = snippet.split(|ch| !word_char(ch));
+        let words = words.skip(usize::from(lower != 0)).filter(|word| {
+            *word != current
+                && word.len() > prefix.len()
+                && word.len() <= 256
+                && word.starts_with(prefix)
+                && word.chars().count() <= 64
+        });
+        let mut suggestions = Vec::new();
+        for word in words {
+            if !suggestions.iter().any(|existing| existing == word) {
+                suggestions.push(word.to_owned());
+            }
+            if suggestions.len() == 8 {
+                break;
+            }
+        }
+        (!suggestions.is_empty()).then_some(Self {
+            document: document.id,
+            pane,
+            revision: document.revision,
+            cursor: document.cursor,
+            range: (document.cursor - left)..(document.cursor + right),
+            words: suggestions,
+            selected: 0,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Editor {
     syntax: Option<SyntaxLayouts>,
+    completion: Option<Completion>,
     trail: Trail,
     shared_state: HashMap<u64, egui::text_edit::TextEditState>,
     prepared_views: std::collections::HashSet<(u64, u64)>,
 }
 
 impl Editor {
+    pub fn close_completion(&mut self) {
+        self.completion = None;
+    }
+
+    pub fn completion_shortcut(
+        &self,
+        document: &Document,
+        pane: u64,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> Option<Command> {
+        if !modifiers.is_none()
+            || !self
+                .completion
+                .as_ref()
+                .is_some_and(|completion| completion.matches(document, pane))
+        {
+            return None;
+        }
+        let action = match key {
+            egui::Key::ArrowUp => CompletionAction::Previous,
+            egui::Key::ArrowDown => CompletionAction::Next,
+            egui::Key::Enter | egui::Key::Tab => CompletionAction::Accept(None),
+            egui::Key::Escape => CompletionAction::Cancel,
+            _ => return None,
+        };
+        Some(Command::Complete(action))
+    }
+
+    pub fn complete(
+        &mut self,
+        ctx: &egui::Context,
+        document: &mut Document,
+        pane: u64,
+        action: CompletionAction,
+    ) -> Reply {
+        if action == CompletionAction::Start {
+            self.completion = Completion::from_document(document, pane);
+            return Ok(if self.completion.is_some() {
+                String::new()
+            } else {
+                "No matching document words at the caret".into()
+            });
+        }
+        if action == CompletionAction::Cancel {
+            self.close_completion();
+            return Ok(String::new());
+        }
+        let completion = self
+            .completion
+            .as_mut()
+            .filter(|completion| completion.matches(document, pane))
+            .ok_or("Run synth complete at the current caret first")?;
+        match action {
+            CompletionAction::List => {
+                return Ok(completion
+                    .words
+                    .iter()
+                    .enumerate()
+                    .map(|(index, word)| {
+                        let marker = if index == completion.selected {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        format!("{marker} {}  {word}", index + 1)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"));
+            }
+            CompletionAction::Previous => {
+                completion.selected = completion.selected.saturating_sub(1)
+            }
+            CompletionAction::Next => {
+                completion.selected = (completion.selected + 1).min(completion.words.len() - 1)
+            }
+            CompletionAction::Accept(number) => {
+                let index = match number {
+                    Some(number) => number
+                        .checked_sub(1)
+                        .filter(|&index| index < completion.words.len())
+                        .ok_or("Suggestion number is outside the completion list")?,
+                    None => completion.selected,
+                };
+                let completion = self.completion.take().unwrap();
+                self.add_undo(ctx, document, pane);
+                let start = completion.range.start;
+                let added = document.replace_chars(completion.range, &completion.words[index]);
+                document.cursor = start + added;
+                document.selection = Some(document.cursor..document.cursor);
+                document.selected_range = None;
+                ctx.memory_mut(|memory| memory.request_focus(Self::id(document, pane)));
+            }
+            CompletionAction::Start | CompletionAction::Cancel => unreachable!(),
+        }
+        Ok(String::new())
+    }
+
+    fn completion_popup(
+        &mut self,
+        ctx: &egui::Context,
+        document: &Document,
+        pane: u64,
+        output: &egui::text_edit::TextEditOutput,
+    ) -> Option<Command> {
+        let Some(completion) = self
+            .completion
+            .as_ref()
+            .filter(|completion| completion.pane == pane)
+        else {
+            return None;
+        };
+        if !completion.matches(document, pane) {
+            self.close_completion();
+            return None;
+        }
+        let cursor = output.cursor_range.map_or_else(
+            || output.galley.from_ccursor(CCursor::new(completion.cursor)),
+            |range| range.primary,
+        );
+        let caret = output
+            .galley
+            .pos_from_cursor(&cursor)
+            .translate(output.galley_pos.to_vec2());
+        if !output.text_clip_rect.intersects(caret.expand(1.0)) {
+            self.close_completion();
+            return None;
+        }
+        let id = Self::id(document, pane);
+        ctx.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        let mut accept = None;
+        let response = egui::Area::new(id.with("word completion"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fade_in(false)
+            .fixed_pos(caret.left_bottom())
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    for (index, word) in completion.words.iter().enumerate() {
+                        if ui
+                            .selectable_label(index == completion.selected, word)
+                            .clicked()
+                        {
+                            accept = Some(index + 1);
+                        }
+                    }
+                });
+            });
+        let pointer_in_popup = ctx
+            .pointer_interact_pos()
+            .is_some_and(|position| response.response.rect.contains(position));
+        if let Some(index) = accept {
+            Some(Command::Complete(CompletionAction::Accept(Some(index))))
+        } else if response.response.clicked_elsewhere()
+            || (!output.response.has_focus() && !pointer_in_popup)
+        {
+            Some(Command::Complete(CompletionAction::Cancel))
+        } else {
+            None
+        }
+    }
+
     pub fn reset_highlighting(&mut self) {
         self.syntax = None;
     }
@@ -213,6 +471,13 @@ impl Editor {
     }
 
     pub fn forget_pane(&mut self, ctx: &egui::Context, pane: u64) {
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|completion| completion.pane == pane)
+        {
+            self.close_completion();
+        }
         self.prepared_views.retain(|&(id, view)| {
             if pane == view {
                 ctx.data_mut(|data| {
@@ -253,7 +518,7 @@ impl Editor {
         config: &Config,
         pane: u64,
         search_match: Option<&std::ops::Range<usize>>,
-    ) -> bool {
+    ) -> (bool, Option<Command>) {
         self.prepare_state(ui.ctx(), document, pane);
         let font = FontId::monospace(config.editor.font_size);
         let id = Self::id(document, pane);
@@ -287,25 +552,6 @@ impl Editor {
         let wrap_lines = document.wrap_lines.unwrap_or(config.editor.wrap_lines);
         let document_id = document.id;
         let path = document.path.clone();
-        let mut layout = |ui: &Ui, text: &str, wrap_width: f32| {
-            let wrap_width = if wrap_lines {
-                wrap_width
-            } else {
-                f32::INFINITY
-            };
-            let mut job = if config.interface.syntax_highlighting {
-                self.syntax
-                    .get_or_insert_with(|| SyntaxLayouts::new(config.palette()))
-                    .highlight(document_id, path.as_deref(), text, &font, foreground)
-            } else {
-                LayoutJob::simple(text.to_owned(), font.clone(), foreground, wrap_width)
-            };
-            if config.editor.tab_size != 4 && job.text.contains('\t') {
-                resize_tabs(&mut job, config.editor.tab_size, ui);
-            }
-            job.wrap.max_width = wrap_width;
-            ui.fonts(|fonts| fonts.layout_job(job))
-        };
         let scroll = ScrollArea::new([!wrap_lines, true]).id_salt(id);
         scroll
             .show(ui, |ui| {
@@ -318,6 +564,25 @@ impl Editor {
                         .layout(Layout::top_down(Align::Min)),
                 );
                 let line_shape = ui.painter().add(egui::Shape::Noop);
+                let mut layout = |ui: &Ui, text: &str, wrap_width: f32| {
+                    let wrap_width = if wrap_lines {
+                        wrap_width
+                    } else {
+                        f32::INFINITY
+                    };
+                    let mut job = if config.interface.syntax_highlighting {
+                        self.syntax
+                            .get_or_insert_with(|| SyntaxLayouts::new(config.palette()))
+                            .highlight(document_id, path.as_deref(), text, &font, foreground)
+                    } else {
+                        LayoutJob::simple(text.to_owned(), font.clone(), foreground, wrap_width)
+                    };
+                    if config.editor.tab_size != 4 && job.text.contains('\t') {
+                        resize_tabs(&mut job, config.editor.tab_size, ui);
+                    }
+                    job.wrap.max_width = wrap_width;
+                    ui.fonts(|fonts| fonts.layout_job(job))
+                };
                 let mut buffer = EditBuffer {
                     document,
                     config: &config.editor,
@@ -481,7 +746,12 @@ impl Editor {
                         line += usize::from(start);
                     }
                 }
-                output.response.has_focus()
+                let command = if config.workspace.completion {
+                    self.completion_popup(ui.ctx(), document, pane, &output)
+                } else {
+                    None
+                };
+                (output.response.has_focus(), command)
             })
             .inner
     }
@@ -584,28 +854,22 @@ pub(crate) fn tab_items(
                             }
                         }
                     }
-                    let icons = style.and_then(|style| style.icons.as_ref());
-                    if icons.is_some() || config.interface.show_file_icons {
-                        let ext = document
-                            .path
-                            .as_deref()
-                            .and_then(std::path::Path::extension)
-                            .and_then(std::ffi::OsStr::to_str);
-                        let icon = if let Some(icons) = icons {
-                            ext.and_then(|ext| icons.extensions.get(&ext.to_lowercase()))
-                                .map_or(icons.default.as_str(), String::as_str)
-                        } else {
-                            match ext {
-                                Some("rs" | "js" | "ts" | "c" | "cpp" | "py") => "<>",
-                                Some("toml" | "json" | "yaml" | "yml") => "{}",
-                                _ => "≡",
+                    if config.interface.show_file_icons {
+                        let path = document.path.as_deref();
+                        if let Some(icons) = style.and_then(|style| style.icons.as_ref()) {
+                            let icon = path
+                                .and_then(std::path::Path::extension)
+                                .and_then(std::ffi::OsStr::to_str)
+                                .and_then(|ext| icons.extensions.get(&ext.to_lowercase()))
+                                .map_or(icons.default.as_str(), String::as_str);
+                            if !icon.is_empty() {
+                                ui.label(
+                                    RichText::new(icon)
+                                        .color(color.unwrap_or(palette.on_surface_variant)),
+                                );
                             }
-                        };
-                        if !icon.is_empty() {
-                            ui.label(
-                                RichText::new(icon)
-                                    .color(color.unwrap_or(palette.on_surface_variant)),
-                            );
+                        } else {
+                            crate::file_icons::show(ui, path, config.interface.tab_font_size * 1.5);
                         }
                     }
                     let label = egui::Label::new(

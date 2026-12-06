@@ -15,7 +15,10 @@ use crate::{
     command::Command,
     cursor_trail,
     layout::Layout,
+    workspace,
 };
+
+pub const DEFAULT_CONFIG: &str = include_str!("../config.toml");
 
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 8.0..=48.0;
 
@@ -35,6 +38,7 @@ pub struct Config {
     pub terminal: Terminal,
     pub interface: Interface,
     pub layout: Option<Layout>,
+    pub workspace: workspace::Settings,
     pub animations: Animations,
     pub cursor_trail: cursor_trail::Settings,
     keybinds: Option<BTreeMap<String, Keybind>>,
@@ -63,6 +67,7 @@ impl Keybind {
     }
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Editor {
@@ -91,6 +96,7 @@ impl Default for Editor {
     }
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -100,6 +106,14 @@ pub enum Theme {
 
 #[derive(Clone, Copy)]
 pub(crate) struct HexColor(pub(crate) Color32);
+
+#[cfg(test)]
+impl serde::Serialize for HexColor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let [red, green, blue, _] = self.0.to_array();
+        serializer.serialize_str(&format!("#{red:02X}{green:02X}{blue:02X}"))
+    }
+}
 
 impl<'de> Deserialize<'de> for HexColor {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -136,6 +150,7 @@ struct ThemeFile {
     palette: ColorOverrides,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ColorOverrides {
@@ -312,6 +327,7 @@ impl Colors {
     }
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Side {
@@ -319,6 +335,7 @@ pub enum Side {
     Right,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CommandTarget {
@@ -327,6 +344,7 @@ pub enum CommandTarget {
     Shared,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Terminal {
@@ -397,6 +415,7 @@ fn parse_shortcut(text: &str) -> Result<egui::KeyboardShortcut, String> {
     Ok(egui::KeyboardShortcut::new(modifiers, key))
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Interface {
@@ -433,7 +452,7 @@ impl Default for Interface {
             show_status_bar: false,
             status_bar_height: 26.0,
             status_bar_font_size: 12.0,
-            show_file_icons: false,
+            show_file_icons: true,
             show_external_file_changes: true,
             enable_search_and_replace: false,
             tab_height: 36.0,
@@ -446,6 +465,7 @@ impl Default for Interface {
     }
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TerminalAnimation {
@@ -467,6 +487,7 @@ impl Default for TerminalAnimation {
     }
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Animations {
@@ -617,7 +638,7 @@ impl Config {
             .ok_or_else(|| io::Error::other("File has no parent directory"))?;
         fs::create_dir_all(directory)?;
         let legacy = installation.with_file_name("config.toml");
-        let default = include_bytes!("../config.toml");
+        let default = DEFAULT_CONFIG.as_bytes();
         let theme = path.with_file_name("theme.toml");
         if !path.try_exists()? {
             if legacy != path && legacy.try_exists()? {
@@ -872,6 +893,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_template_covers_current_schema_and_theme() {
+        use std::collections::BTreeSet;
+
+        fn check(documented: &toml::Value, schema: impl serde::Serialize, compatibility: &[&str]) {
+            let actual: BTreeSet<_> = documented.as_table().unwrap().keys().cloned().collect();
+            let schema = serde_json::to_value(schema).unwrap();
+            let expected: BTreeSet<_> = schema
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|key| !compatibility.contains(&key.as_str()))
+                .cloned()
+                .collect();
+            assert_eq!(actual, expected);
+        }
+
+        let inventory = DEFAULT_CONFIG
+            .replace("# formatter =", "formatter =")
+            .replace("# shell =", "shell =");
+        let template: toml::Value = toml::from_str(&inventory).unwrap();
+        let config = Config::parse(&inventory).unwrap();
+        check(&template["editor"], config.editor, &["theme"]);
+        check(
+            &template["interface"],
+            config.interface,
+            &["tab_new_button"],
+        );
+        check(
+            &template["terminal"],
+            config.terminal,
+            &["animation_ms", "toggle_key"],
+        );
+        check(&template["animations"], &config.animations, &[]);
+        check(
+            &template["animations"]["terminal"],
+            config.animations.terminal.unwrap(),
+            &[],
+        );
+        check(&template["animations"]["tabs"], config.animations.tabs, &[]);
+        check(
+            &template["animations"]["line_numbers"],
+            config.animations.line_numbers,
+            &[],
+        );
+        check(
+            &template["animations"]["status_bar"],
+            config.animations.status_bar,
+            &[],
+        );
+        check(&template["cursor_trail"], config.cursor_trail, &[]);
+
+        let example = DEFAULT_CONFIG
+            .split_once("# mode = ")
+            .unwrap()
+            .1
+            .split_once("\n\n# Compatibility")
+            .unwrap()
+            .0;
+        let example = format!("mode = {example}")
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: ThemeFile = toml::from_str(&example).unwrap();
+        let example: toml::Value = toml::from_str(&example).unwrap();
+        check(
+            &example["palette"],
+            &parsed.palette,
+            &[
+                "decoration_accent_1",
+                "decoration_accent_2",
+                "decoration_accent_3",
+            ],
+        );
+        let stock: ThemeFile = toml::from_str(include_str!("../theme.toml")).unwrap();
+        assert!(parsed.mode == stock.mode);
+        let mut actual = serde_json::to_value(&parsed.palette).unwrap();
+        actual["error"] = serde_json::Value::Null;
+        assert_eq!(actual, serde_json::to_value(stock.palette).unwrap());
+        assert_eq!(actual["primary"], "#DE916D");
+    }
+
+    #[test]
     fn legacy_interface_visibility_keys_are_still_accepted() {
         let config = Config::parse(
             "[interface]\nenable_tabs = true\nenable_line_numbers = true\nenable_syntax_highlighting = true\nenable_status_bar = true",
@@ -956,7 +1060,7 @@ mod tests {
             fs::read_to_string(&theme).unwrap(),
             include_str!("../theme.toml")
         );
-        assert_eq!(Config::load(&path).unwrap().1.len(), 17);
+        assert_eq!(Config::load(&path).unwrap().1.len(), 19);
 
         let custom_theme = "mode = 'light'";
         fs::write(&theme, custom_theme).unwrap();

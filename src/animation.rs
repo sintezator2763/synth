@@ -1,6 +1,7 @@
 use eframe::egui;
 use serde::Deserialize;
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -15,6 +16,7 @@ pub enum Direction {
     OutIn,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Style {
@@ -86,6 +88,7 @@ fn bounce_out(t: f32) -> f32 {
     7.5625 * (t - shift).powi(2) + height
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Animation {

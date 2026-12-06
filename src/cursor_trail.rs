@@ -3,6 +3,7 @@ use serde::Deserialize;
 
 use crate::animation::{Direction, Style};
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Target {
@@ -13,6 +14,7 @@ pub enum Target {
     Both,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Appearance {
@@ -22,6 +24,7 @@ enum Appearance {
     Solid,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {

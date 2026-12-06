@@ -8,6 +8,7 @@ use crate::{
     config::{Config, HexColor},
     document::{Document, Documents},
     editor,
+    workspace::{Feature, Workspace},
 };
 
 #[derive(Default, Deserialize)]
@@ -167,6 +168,9 @@ pub struct FileIcons {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Widget {
     Tabs,
+    Workspace {
+        feature: Feature,
+    },
     Label {
         #[serde(default)]
         text: String,
@@ -228,11 +232,6 @@ impl Field {
             Self::Dirty => if document.dirty() { "*" } else { "" }.into(),
         }
     }
-}
-
-pub enum Event {
-    Command(Command),
-    SelectTab(u64),
 }
 
 impl Layout {
@@ -300,6 +299,24 @@ impl Layout {
                     {
                         Some("expected menu text and at least one named item")
                     }
+                    Widget::Workspace {
+                        feature: Feature::Completion,
+                    } => Some("completion is positioned at the caret and does not use a panel"),
+                    Widget::Workspace { feature }
+                        if panel.widgets.len() != 1
+                            && matches!(
+                                feature,
+                                Feature::Explorer
+                                    | Feature::Outline
+                                    | Feature::SourceControl
+                                    | Feature::Timeline
+                                    | Feature::Minimap
+                                    | Feature::Problems
+                                    | Feature::Output
+                            ) =>
+                    {
+                        Some("this workspace feature needs its own panel")
+                    }
                     Widget::Space { size } if !(0.0..=500.0).contains(size) => {
                         Some("space size must be between 0 and 500")
                     }
@@ -355,16 +372,30 @@ impl Layout {
         Ok(())
     }
 
+    pub fn has_feature(&self, feature: Feature) -> bool {
+        self.panels.iter().any(|panel| {
+            panel.widgets.iter().any(|widget| {
+            matches!(widget, Widget::Workspace { feature: placed } if *placed == feature)
+        })
+        })
+    }
+
     pub fn show(
         &self,
         ctx: &egui::Context,
         documents: &Documents,
         config: &Config,
         enabled: bool,
-    ) -> Vec<Event> {
+        workspace: &mut Workspace,
+    ) -> Vec<Command> {
         let mut events = Vec::new();
         let palette = config.palette();
         for panel in &self.panels {
+            if !panel.widgets.is_empty() && panel.widgets.iter().all(|widget| {
+                matches!(widget, Widget::Workspace { feature } if !workspace.visible(*feature, config))
+            }) {
+                continue;
+            }
             let id = egui::Id::new(("custom layout", &panel.id));
             let available = panel.dock.span(ctx.available_rect());
             let size = panel.size.min((available - 64.0).max(0.0));
@@ -390,6 +421,23 @@ impl Layout {
                 }
                 ui.style_mut().override_font_id = Some(FontId::proportional(panel.style.font_size));
                 ui.spacing_mut().item_spacing = egui::Vec2::splat(panel.style.spacing);
+                if let [Widget::Workspace { feature }] = panel.widgets.as_slice()
+                    && matches!(
+                        feature,
+                        Feature::Explorer
+                            | Feature::Outline
+                            | Feature::SourceControl
+                            | Feature::Timeline
+                            | Feature::Minimap
+                            | Feature::Problems
+                            | Feature::Output
+                    )
+                {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        events.extend(workspace.show(*feature, ui, documents.current(), config));
+                    });
+                    return;
+                }
                 let scroll = if horizontal {
                     ScrollArea::horizontal()
                 } else {
@@ -428,6 +476,7 @@ impl Layout {
                                             documents,
                                             config,
                                             &panel.style,
+                                            workspace,
                                         ));
                                     });
                                 }
@@ -454,8 +503,13 @@ impl Widget {
         documents: &Documents,
         config: &Config,
         style: &PanelStyle,
-    ) -> Option<Event> {
+        workspace: &mut Workspace,
+    ) -> Option<Command> {
         match self {
+            Self::Workspace { feature } => workspace
+                .visible(*feature, config)
+                .then(|| workspace.show(*feature, ui, documents.current(), config))
+                .flatten(),
             Self::Tabs => editor::tab_items(
                 ui,
                 documents,
@@ -463,7 +517,7 @@ impl Widget {
                 style.foreground.map(|color| color.0),
                 style.accent.map(|color| color.0),
             )
-            .map(|index| Event::SelectTab(documents.items[index].id)),
+            .map(|index| Command::FocusTab(index + 1)),
             Self::Label { text, field } => {
                 let value = field.map_or_else(
                     || text.clone(),
@@ -485,8 +539,7 @@ impl Widget {
                 ..
             } => button(ui, text, icon.as_deref(), tooltip.as_deref(), style)
                 .then(|| action.clone())
-                .flatten()
-                .map(Event::Command),
+                .flatten(),
             Self::Menu { text, icon, items } => {
                 let mut selected = None;
                 let trigger = styled_button(text, icon.as_deref(), style);
@@ -499,7 +552,7 @@ impl Widget {
                             item.tooltip.as_deref(),
                             style,
                         ) {
-                            selected = item.action.clone().map(Event::Command);
+                            selected = item.action.clone();
                             ui.close_menu();
                         }
                     }
@@ -571,6 +624,97 @@ mod tests {
     }
 
     #[test]
+    fn workspace_template_examples_place_each_toggle_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let layout_path = path.with_file_name("layout.toml");
+        let template = crate::config::DEFAULT_CONFIG;
+        let examples = template
+            .split_once("# Workspace layout examples.")
+            .unwrap()
+            .1
+            .split_once("# Custom layout.")
+            .unwrap()
+            .0;
+        let blocks = examples
+            .split("# [[layout.panels]]")
+            .skip(1)
+            .map(|block| {
+                let body = block
+                    .lines()
+                    .map(|line| line.strip_prefix("# ").unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("[[layout.panels]]{body}\n")
+            })
+            .collect::<Vec<_>>();
+        let mut combined = blocks.join("\n");
+        combined.push_str("\n[layout.terminal]\ndock = 'bottom'\nfraction = 0.33\n");
+        fs::write(layout_path, combined).unwrap();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let documents = Documents::default();
+        for &(feature, key) in Feature::ALL {
+            for active in [false, true] {
+                fs::write(
+                    &path,
+                    template.replace(&format!("{key} = false"), &format!("{key} = {active}")),
+                )
+                .unwrap();
+                let (config, _) = Config::load(&path).unwrap();
+                for &(other, _) in Feature::ALL {
+                    assert_eq!(config.workspace.enabled(other), active && feature == other);
+                }
+                let layout = config.layout.as_ref().unwrap();
+                assert_eq!(
+                    layout.has_feature(feature),
+                    feature != Feature::Completion,
+                    "{key}"
+                );
+                for custom in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut workspace = Workspace::default();
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            if custom {
+                                assert!(
+                                    layout
+                                        .show(ctx, &documents, &config, true, &mut workspace)
+                                        .is_empty()
+                                );
+                            } else {
+                                assert!(
+                                    workspace
+                                        .show_default(ctx, documents.current(), &config, true)
+                                        .is_empty()
+                                );
+                            }
+                            assert_eq!(
+                                screen != ctx.available_rect(),
+                                active && feature != Feature::Completion,
+                                "{key}, custom={custom}"
+                            );
+                        },
+                    );
+                }
+            }
+        }
+        let old = "[interface]\nenable_tabs = true\n[terminal]\nwidth_fraction = 0.44\n";
+        fs::write(&path, old).unwrap();
+        let old = Config::load(&path).unwrap().0;
+        assert!(old.interface.show_tabs);
+        assert!(
+            Feature::ALL
+                .iter()
+                .all(|&(feature, _)| !old.workspace.enabled(feature))
+        );
+    }
+
+    #[test]
     fn example_layout_renders_docks_and_dispatches_widgets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -608,7 +752,8 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    events = layout.show(ctx, &documents, &config, enabled);
+                    events =
+                        layout.show(ctx, &documents, &config, enabled, &mut Workspace::default());
                     assert_eq!(ctx.available_rect().left(), 168.0);
                     assert_eq!(ctx.available_rect().top(), 44.0);
                     assert_eq!(ctx.available_rect().bottom(), 430.0);
@@ -635,19 +780,16 @@ mod tests {
         let second_tab = text_rect(&shapes, &documents.items[1].name()).center();
         assert!(text_rect(&shapes, "Col 1").right() > 590.0);
         let (_, events) = click(new_button, true);
-        assert!(matches!(events.as_slice(), [Event::Command(Command::New)]));
+        assert!(matches!(events.as_slice(), [Command::New]));
         let (_, events) = click(second_tab, true);
-        assert!(matches!(events.as_slice(), [Event::SelectTab(1)]));
+        assert!(matches!(events.as_slice(), [Command::FocusTab(2)]));
         let (_, events) = click(new_button, false);
         assert!(events.is_empty());
         frame(Vec::new(), true);
         click(text_rect(&shapes, "File").center(), true);
         let (menu, _) = frame(Vec::new(), true);
         let (_, events) = click(text_rect(&menu, "Save all").center(), true);
-        assert!(matches!(
-            events.as_slice(),
-            [Event::Command(Command::SaveAll)]
-        ));
+        assert!(matches!(events.as_slice(), [Command::SaveAll]));
     }
 
     #[test]

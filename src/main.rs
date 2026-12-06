@@ -6,10 +6,12 @@ mod config;
 mod cursor_trail;
 mod document;
 mod editor;
+mod file_icons;
 mod graphics;
 mod layout;
 mod recovery;
 mod terminal;
+mod workspace;
 
 use std::{
     collections::HashMap,
@@ -19,7 +21,7 @@ use std::{
     sync::mpsc,
 };
 
-use command::{Command, Reply, Request, Zoom};
+use command::{Command, CompletionAction, PanelView, Reply, Request, Zoom};
 use config::{Bindings, Config, FileWatch, ShortcutAction, Side};
 use document::{DiskChange, Documents};
 use editor::{Editor, SearchBar};
@@ -136,6 +138,7 @@ struct Synth {
     formatted: (mpsc::Sender<FormatResult>, mpsc::Receiver<FormatResult>),
     editor: Editor,
     search_bar: SearchBar,
+    workspace: workspace::Workspace,
     recovery: Option<Recovery>,
     recovery_error: Option<String>,
     terminal: Option<Terminal>,
@@ -145,6 +148,7 @@ struct Synth {
     config_error: Option<String>,
     notice: Option<Reply>,
     confirmation: Option<Confirmation>,
+    open_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
     closing: bool,
     pending_focus: Option<Focus>,
     #[cfg(windows)]
@@ -207,6 +211,7 @@ impl Synth {
             formatted: mpsc::channel(),
             editor: Editor::default(),
             search_bar: SearchBar::default(),
+            workspace: workspace::Workspace::default(),
             recovery: None,
             recovery_error: None,
             terminal: None,
@@ -216,6 +221,7 @@ impl Synth {
             config_error: None,
             notice: setup_error.or(watch_error).map(Err),
             confirmation: None,
+            open_dialog: None,
             closing: false,
             pending_focus: Some(Focus::Editor),
             #[cfg(windows)]
@@ -236,6 +242,10 @@ impl Synth {
             self.bindings = bindings;
             if self.config.terminal.font_size != config.terminal.font_size {
                 self.terminal_font_override = None;
+            }
+            self.workspace.reconcile(&config.workspace);
+            if !config.workspace.completion {
+                self.editor.close_completion();
             }
             self.config = config;
             if !self.config.interface.enable_search_and_replace {
@@ -342,13 +352,14 @@ impl Synth {
         leaves.into_iter().map(|(id, _)| id).collect()
     }
 
-    fn show_panes(&mut self, ui: &mut egui::Ui) {
+    fn show_panes(&mut self, ui: &mut egui::Ui) -> Option<Command> {
         let mut leaves = Vec::new();
         let area = ui.available_rect_before_wrap();
         self.layout.leaves(area, &mut leaves);
         let active = self.active_pane;
         let fallback = self.documents.active;
         let mut focus = None;
+        let mut action = None;
         for (id, rect) in leaves {
             if !rect.is_positive() {
                 continue;
@@ -395,9 +406,12 @@ impl Synth {
                 (0, None, None)
             };
             let highlight = (!inactive).then(|| self.search_bar.highlight()).flatten();
-            let focused = self
+            let (focused, command) = self
                 .editor
                 .show(&mut child, doc, &self.config, id, highlight);
+            if !inactive {
+                action = command;
+            }
             if inactive {
                 pane.cursors
                     .insert(doc.id, (doc.cursor, doc.selected_range.clone()));
@@ -413,6 +427,7 @@ impl Synth {
             self.focus_pane(id);
         }
         ui.advance_cursor_after_rect(area);
+        action
     }
 
     fn format_document(&self, ctx: &egui::Context) -> Reply {
@@ -443,6 +458,13 @@ impl Synth {
     }
 
     fn execute(&mut self, ctx: &egui::Context, command: Command) -> Reply {
+        let reply = self.execute_inner(ctx, command);
+        self.workspace.record(&self.config.workspace, &reply);
+        ctx.request_repaint();
+        reply
+    }
+
+    fn execute_inner(&mut self, ctx: &egui::Context, command: Command) -> Reply {
         if matches!(command, Command::CancelDialog) {
             if self.confirmation.take().is_none() {
                 return Err("No confirmation dialog is open".into());
@@ -472,6 +494,33 @@ impl Synth {
         }
         let reply = match command {
             Command::Open(path) => self.documents.open(Path::new(&path)),
+            Command::OpenDialog => {
+                if self.open_dialog.is_none() {
+                    let directory = self
+                        .documents
+                        .current()
+                        .path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                        .or_else(|| env::current_dir().ok());
+                    let (send, receive) = mpsc::channel();
+                    let ctx = ctx.clone();
+                    std::thread::Builder::new()
+                        .name("synth-file-picker".into())
+                        .spawn(move || {
+                            let mut dialog = rfd::FileDialog::new().set_title("Open File");
+                            if let Some(directory) = directory {
+                                dialog = dialog.set_directory(directory);
+                            }
+                            let _ = send.send(dialog.pick_file());
+                            ctx.request_repaint();
+                        })
+                        .map_err(|error| io_message(&error))?;
+                    self.open_dialog = Some(receive);
+                }
+                Ok(String::new())
+            }
             Command::OpenEncoded(encoding, path) => self
                 .documents
                 .open_encoded(Path::new(&path), Some(encoding)),
@@ -593,9 +642,15 @@ impl Synth {
             }
             Command::ConfigPath => Ok(self.config_path.display().to_string()),
             Command::ConfigCheck => check_config(&self.config_path),
+            Command::ConfigDefaults => Ok(config::DEFAULT_CONFIG.into()),
             Command::ConfigReload => self.reload_config(ctx),
             Command::SaveAll => self.documents.save_all(),
             Command::SelectTab(number) => self.documents.select(number),
+            Command::FocusTab(number) => {
+                let reply = self.documents.select(number)?;
+                self.pending_focus = Some(Focus::Editor);
+                Ok(reply)
+            }
             Command::Reopen => self.documents.reopen(),
             Command::Encoding(encoding) => self.documents.current_mut().set_encoding(encoding),
             Command::LineEnding(ending) => self.documents.current_mut().set_ending(ending),
@@ -615,6 +670,40 @@ impl Synth {
                 Ok("Restarting terminal".into())
             }
             Command::Format => self.format_document(ctx),
+            Command::Explorer(action) => {
+                self.workspace
+                    .explorer(ctx, &self.config, self.documents.current(), action)
+            }
+            Command::Activity(view) => self.workspace.activity(&self.config, view),
+            Command::Panel(view) => {
+                let reply = self.workspace.select_panel(&self.config, view)?;
+                let open = view == PanelView::Terminal;
+                if self.terminal_open != open {
+                    self.toggle_terminal();
+                } else if open {
+                    self.pending_focus = Some(Focus::Terminal);
+                }
+                Ok(reply)
+            }
+            Command::GitRefresh(query) => {
+                self.workspace
+                    .git(ctx, &self.config, self.documents.current(), query, true)
+            }
+            Command::GitShow(query) => {
+                self.workspace
+                    .git(ctx, &self.config, self.documents.current(), query, false)
+            }
+            Command::ClearOutput => self.workspace.clear_output(&self.config),
+            Command::Complete(action) => {
+                if !self.config.workspace.completion {
+                    return Err("Enable workspace.completion to suggest document words".into());
+                }
+                if action == CompletionAction::Start {
+                    self.pending_focus = Some(Focus::Editor);
+                }
+                self.editor
+                    .complete(ctx, self.documents.current_mut(), self.active_pane, action)
+            }
             Command::Split(down) => {
                 if self.panes.len() >= 16 {
                     return Err("At most 16 editor panes are supported".into());
@@ -866,6 +955,9 @@ impl Synth {
         let search_open = self.search_bar.is_open();
         let query_focused = ctx.memory(|memory| memory.has_focus(SearchBar::query_id()));
         let dialog_open = self.confirmation.is_some();
+        let editor_focused = ctx.memory(|memory| {
+            memory.has_focus(Editor::id(self.documents.current(), self.active_pane))
+        });
         let available = |action: &ShortcutAction| {
             let ShortcutAction::Synth(command) = action else {
                 return !dialog_open;
@@ -875,6 +967,9 @@ impl Synth {
             }
             match command {
                 Command::CancelDialog => false,
+                Command::Complete(_) => {
+                    self.config.workspace.completion && !terminal_focused && editor_focused
+                }
                 Command::ToggleSearch => {
                     self.config.interface.enable_search_and_replace && !terminal_focused
                 }
@@ -899,17 +994,33 @@ impl Synth {
                     modifiers,
                     ..
                 } = event
-                    && let Some((_, command)) = self.bindings.iter().find(|(shortcut, command)| {
+                {
+                    if editor_focused
+                        && !dialog_open
+                        && self.config.workspace.completion
+                        && let Some(command) = self.editor.completion_shortcut(
+                            self.documents.current(),
+                            self.active_pane,
+                            *key,
+                            *modifiers,
+                        )
+                    {
+                        if *pressed && !*repeat {
+                            commands.push(ShortcutAction::Synth(command));
+                        }
+                        return false;
+                    }
+                    if let Some((_, command)) = self.bindings.iter().find(|(shortcut, command)| {
                         *key == shortcut.logical_key
                             && modifiers.matches_exact(shortcut.modifiers)
                             && available(command)
-                    })
-                {
-                    if *pressed && !*repeat {
-                        commands.push(command.clone());
+                    }) {
+                        if *pressed && !*repeat {
+                            commands.push(command.clone());
+                        }
+                        discard_text = *pressed && terminal::printable_key(*key).is_some();
+                        return false;
                     }
-                    discard_text = *pressed && terminal::printable_key(*key).is_some();
-                    return false;
                 }
                 true
             });
@@ -978,6 +1089,15 @@ impl Synth {
             .and_then(|layout| layout.terminal)
             .unwrap_or(layout::TerminalDock {
                 dock: match self.config.terminal.side {
+                    _ if self
+                        .workspace
+                        .visible(workspace::Feature::PanelTabs, &self.config)
+                        && self.config.layout.as_ref().is_none_or(|layout| {
+                            layout.has_feature(workspace::Feature::PanelTabs)
+                        }) =>
+                    {
+                        layout::Dock::Bottom
+                    }
                     Side::Left => layout::Dock::Left,
                     Side::Right => layout::Dock::Right,
                 },
@@ -1052,13 +1172,63 @@ impl Synth {
         );
     }
 
-    fn select_tab_from_ui(&mut self, index: usize) {
-        if self.confirmation.is_none() {
-            self.remember_pane();
-            self.documents.active = index;
-            self.restore_tab_cursor();
-            self.pending_focus = Some(Focus::Editor);
+    fn poll_open_dialog(&mut self, ctx: &egui::Context) {
+        if self.confirmation.is_none()
+            && let Some(result) = self.open_dialog.as_ref().map(mpsc::Receiver::try_recv)
+        {
+            match result {
+                Ok(path) => {
+                    self.open_dialog = None;
+                    self.pending_focus = Some(Focus::Editor);
+                    if let Some(path) = path {
+                        self.notice = Some(self.execute(ctx, Command::Open(path.into_os_string())));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.open_dialog = None;
+                    self.notice = Some(Err("File picker closed unexpectedly".into()));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
+    }
+
+    fn poll_settings_reload(&mut self, ctx: &egui::Context) {
+        if let Some(watcher) = &mut self.watcher {
+            match watcher.ready(ctx) {
+                Ok(true) => {
+                    let _ = self.reload_config(ctx);
+                }
+                Ok(false) => {}
+                Err(error) => self.config_error = Some(format!("Config watcher: {error}")),
+            }
+        }
+    }
+
+    fn poll_workspace(&mut self, ctx: &egui::Context) {
+        if self.confirmation.is_none()
+            && let Some(document) = self
+                .workspace
+                .poll(self.terminal_open, self.documents.current())
+        {
+            self.remember_pane();
+            let previous = self.documents.current().id;
+            let reply = self.documents.open_prepared(document);
+            if self.documents.current().id != previous {
+                self.restore_tab_cursor();
+            }
+            self.pending_focus = Some(Focus::Editor);
+            self.workspace.record(&self.config.workspace, &reply);
+            ctx.request_repaint();
+        }
+    }
+
+    fn execute_from_ui(&mut self, ctx: &egui::Context, command: Command) {
+        let quiet = matches!(command, Command::FocusTab(_) | Command::Goto { .. });
+        self.notice = match self.execute(ctx, command) {
+            Ok(message) => (!quiet && !message.is_empty()).then_some(Ok(message)),
+            Err(error) => Some(Err(error)),
+        };
     }
 }
 
@@ -1074,15 +1244,7 @@ impl eframe::App for Synth {
         if std::mem::take(&mut self.maximize_on_startup) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
-        if let Some(watcher) = &mut self.watcher {
-            match watcher.ready(ctx) {
-                Ok(true) => {
-                    let _ = self.reload_config(ctx);
-                }
-                Ok(false) => {}
-                Err(error) => self.config_error = Some(format!("Config watcher: {error}")),
-            }
-        }
+        self.poll_settings_reload(ctx);
         while let Ok((id, revision, result)) = self.formatted.1.try_recv() {
             let Some(doc) = self
                 .documents
@@ -1102,17 +1264,26 @@ impl eframe::App for Synth {
                         let cursor = doc.position();
                         let _ = doc.replace_formatted(text, cursor);
                     }
+                    self.workspace
+                        .record(&self.config.workspace, &Ok("Formatter finished".into()));
                     self.notice = None;
                 }
-                Err(error) => self.notice = Some(Err(error)),
+                Err(error) => {
+                    let reply = Err(error);
+                    self.workspace.record(&self.config.workspace, &reply);
+                    self.notice = Some(reply);
+                }
             }
         }
+        self.poll_open_dialog(ctx);
         while let Ok(request) = self.commands.try_recv() {
             let reply = self.execute(ctx, request.command);
             let _ = request.respond.send(reply);
         }
         for error in self.shell_errors.1.try_iter() {
-            self.notice = Some(Err(error));
+            let reply = Err(error);
+            self.workspace.record(&self.config.workspace, &reply);
+            self.notice = Some(reply);
         }
         for action in self.shortcut_commands(ctx) {
             let result = match action {
@@ -1123,36 +1294,28 @@ impl eframe::App for Synth {
                 self.notice = Some(Err(error));
             }
         }
-        let custom_layout = self.config.layout.is_some();
-        if let Some(layout) = &self.config.layout {
-            let events = layout.show(
+        let enabled = self.confirmation.is_none();
+        self.poll_workspace(ctx);
+        let events = if let Some(layout) = &self.config.layout {
+            layout.show(
                 ctx,
                 &self.documents,
                 &self.config,
-                self.confirmation.is_none(),
-            );
-            for event in events {
-                match event {
-                    layout::Event::SelectTab(id) => {
-                        if let Some(index) =
-                            self.documents.items.iter().position(|doc| doc.id == id)
-                        {
-                            self.select_tab_from_ui(index);
-                        }
-                    }
-                    layout::Event::Command(command) => match self.execute(ctx, command) {
-                        Ok(message) => self.notice = (!message.is_empty()).then_some(Ok(message)),
-                        Err(error) => self.notice = Some(Err(error)),
-                    },
-                }
+                enabled,
+                &mut self.workspace,
+            )
+        } else {
+            if let Some(index) = editor::tabs(ctx, &self.documents, &self.config) {
+                self.execute_from_ui(ctx, Command::FocusTab(index + 1));
             }
-        } else if let Some(index) = editor::tabs(ctx, &self.documents, &self.config) {
-            self.select_tab_from_ui(index);
+            editor::status(ctx, self.documents.current(), &self.config);
+            self.workspace
+                .show_default(ctx, self.documents.current(), &self.config, enabled)
+        };
+        for command in events {
+            self.execute_from_ui(ctx, command);
         }
         self.check_document_on_disk(ctx);
-        if !custom_layout {
-            editor::status(ctx, self.documents.current(), &self.config);
-        }
         if self.pending_focus == Some(Focus::Editor) {
             let id = Editor::id(self.documents.current(), self.active_pane);
             ctx.memory_mut(|memory| memory.request_focus(id));
@@ -1256,7 +1419,9 @@ impl eframe::App for Synth {
                     }
                     self.editor.prepare_state(ctx, document, self.active_pane);
                     self.search_bar.show(ui, document, self.active_pane);
-                    self.show_panes(ui);
+                    if let Some(command) = self.show_panes(ui) {
+                        self.execute_from_ui(ctx, command);
+                    }
                     self.remember_pane();
                 });
                 if reload && let Err(error) = self.execute(ctx, Command::Reload) {
@@ -1393,10 +1558,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             license.write_md(&mut notices);
         }
         print!(
-            "{}\n{}\n{notices}",
+            "{}\n{}\n{}\n{notices}",
             include_str!("../assets/fonts/Mono-OFL.txt"),
-            include_str!("../assets/fonts/Sans-OFL.txt")
+            include_str!("../assets/fonts/Sans-OFL.txt"),
+            include_str!("../assets/seti/LICENSE.txt")
         );
+        return Ok(());
+    }
+    if args.len() == 2 && args[0] == "config" && args[1] == "defaults" {
+        use io::Write as _;
+        io::stdout()
+            .lock()
+            .write_all(config::DEFAULT_CONFIG.as_bytes())?;
         return Ok(());
     }
     let installation = config::installation_path()?;
@@ -1479,6 +1652,48 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_picker_accepts_selection_and_cancellation_without_a_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("picked.js");
+        std::fs::write(&file, "let picked = true;").unwrap();
+        let installation = directory.path().join("test-synth");
+        let settings = directory.path().join("config.toml");
+        std::fs::write(&settings, "[editor]\nrecover_unsaved_documents = false\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Synth::new(&ctx, installation, settings);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let (send, receive) = mpsc::channel();
+            app.open_dialog = Some(receive);
+            app.pending_focus = None;
+            app.poll_open_dialog(ctx);
+            assert!(app.open_dialog.is_some());
+            assert!(app.pending_focus.is_none());
+
+            send.send(None).unwrap();
+            app.poll_open_dialog(ctx);
+            assert!(app.open_dialog.is_none());
+            assert!(app.documents.current().path.is_none());
+            assert!(app.pending_focus == Some(Focus::Editor));
+
+            let (send, receive) = mpsc::channel();
+            send.send(Some(file.clone())).unwrap();
+            app.open_dialog = Some(receive);
+            app.confirmation = Some(Confirmation::Reload(app.documents.current().id));
+            app.poll_open_dialog(ctx);
+            assert!(app.open_dialog.is_some());
+            assert!(app.documents.current().path.is_none());
+
+            app.execute(ctx, Command::CancelDialog).unwrap();
+            app.poll_open_dialog(ctx);
+            assert!(app.open_dialog.is_none());
+            assert_eq!(
+                app.documents.current().path.as_deref(),
+                Some(file.as_path())
+            );
+        });
+    }
 
     #[test]
     fn nested_panes_close_without_losing_siblings() {
