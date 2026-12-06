@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::{
     command::{ActivityView, Command, ExplorerAction, GitQuery, PanelView, Reply},
-    config::Config,
+    config::{Config, Palette},
     document::Document,
     file_icons,
     layout::Dock,
@@ -24,10 +24,33 @@ use crate::{
 
 macro_rules! features {
     ($($variant:ident => $field:ident),+ $(,)?) => {
-        #[derive(Default, Deserialize)]
+        #[cfg_attr(test, derive(serde::Serialize))]
+        #[derive(Deserialize)]
         #[serde(default, deny_unknown_fields)]
         pub struct Settings {
             $(pub $field: bool,)+
+            pub explorer_width: f32,
+            pub explorer_resizable: bool,
+            pub bottom_panel_height: f32,
+            pub bottom_panel_resizable: bool,
+            pub minimap_syntax_colors: bool,
+            pub quick_open: bool,
+            pub command_palette: bool,
+        }
+
+        impl Default for Settings {
+            fn default() -> Self {
+                Self {
+                    $($field: false,)+
+                    explorer_width: 248.0,
+                    explorer_resizable: false,
+                    bottom_panel_height: 156.0,
+                    bottom_panel_resizable: false,
+                    minimap_syntax_colors: true,
+                    quick_open: false,
+                    command_palette: false,
+                }
+            }
         }
 
         #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
@@ -77,25 +100,20 @@ const SIDE: &[Feature] = &[
     Feature::Timeline,
 ];
 const BOTTOM: &[Feature] = &[Feature::Problems, Feature::Output];
+const STATUS: &[Feature] = &[
+    Feature::GitBranch,
+    Feature::DiagnosticStatus,
+    Feature::Indentation,
+    Feature::Language,
+];
 const DEFAULT_DOCKS: &[(Dock, f32, &[Feature])] = &[
-    (Dock::Left, 108.0, &[Feature::Activity]),
+    (Dock::Left, 48.0, &[Feature::Activity]),
     (Dock::Left, 248.0, &[Feature::Explorer]),
     (Dock::Left, 210.0, &[Feature::Outline]),
     (Dock::Left, 248.0, &[Feature::SourceControl]),
     (Dock::Left, 220.0, &[Feature::Timeline]),
     (Dock::Top, 30.0, &[Feature::Split, Feature::Breadcrumbs]),
-    (Dock::Right, 88.0, &[Feature::Minimap]),
-    (
-        Dock::Bottom,
-        26.0,
-        &[
-            Feature::GitBranch,
-            Feature::DiagnosticStatus,
-            Feature::Indentation,
-            Feature::Language,
-        ],
-    ),
-    (Dock::Bottom, 30.0, &[Feature::PanelTabs]),
+    (Dock::Bottom, 26.0, STATUS),
     (Dock::Bottom, 156.0, &[Feature::Problems]),
     (Dock::Bottom, 156.0, &[Feature::Output]),
 ];
@@ -265,9 +283,207 @@ struct Explorer {
     entries: Vec<Entry>,
     directory: Option<Job<Directory>>,
     opening: Option<Job<Document>>,
+    trashing: Option<Job<PathBuf>>,
+    mutation: Option<Job<ExplorerEdit>>,
+    renaming: bool,
+    pending_trash: Option<PathBuf>,
     error: Option<String>,
     limited: bool,
     icons: Option<file_icons::Cache>,
+}
+
+pub enum ExplorerEdit {
+    Created { path: PathBuf, directory: bool },
+    Renamed { from: PathBuf, to: PathBuf },
+}
+
+pub fn validate_entry_name(name: &std::ffi::OsStr) -> Result<(), String> {
+    let path = Path::new(name);
+    let mut parts = path.components();
+    let text = name.to_string_lossy();
+    if !matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
+        || parts.next().is_some()
+        || text.contains(['/', '\\', '\0'])
+        || text.trim().is_empty()
+    {
+        return Err("Enter a single file or folder name, without slashes".into());
+    }
+    #[cfg(windows)]
+    {
+        let base = text
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if text.contains([':', '*', '?', '"', '<', '>', '|'])
+            || text.ends_with(['.', ' '])
+            || text.chars().any(|ch| ch.is_control())
+            || matches!(base.as_str(), "CON" | "NUL" | "PRN" | "AUX")
+            || base
+                .strip_prefix("COM")
+                .or_else(|| base.strip_prefix("LPT"))
+                .is_some_and(|number| {
+                    matches!(
+                        number,
+                        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+        {
+            return Err("This name is reserved or invalid on Windows".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let encode = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    };
+    let from = encode(from)?;
+    let to = encode(to)?;
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let encode = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let from = encode(from);
+    let to = encode(to);
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn rename_without_replace(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Safe rename is not supported on this platform",
+    ))
+}
+
+fn validate_directory(path: &Path, root: &Path) -> Result<(), String> {
+    if path == root {
+        if fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir())
+            && fs::canonicalize(root).ok().as_deref() == Some(root)
+        {
+            return Ok(());
+        }
+        return Err("Explorer root changed on disk; choose it again".into());
+    }
+    trash_target(path, root, true)
+}
+
+fn create_entry(
+    path: PathBuf,
+    root: &Path,
+    directory: bool,
+    cancel: &Cancellation,
+) -> Result<ExplorerEdit, String> {
+    let parent = path.parent().ok_or("Expected a parent folder")?;
+    validate_directory(parent, root)?;
+    if cancel.stopped() {
+        return Err("Creation cancelled".into());
+    }
+    let result = if directory {
+        fs::create_dir(&path)
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map(drop)
+    };
+    result.map_err(|error| format!("Could not create {}: {error}", path.display()))?;
+    Ok(ExplorerEdit::Created { path, directory })
+}
+
+fn trash_target(path: &Path, root: &Path, directory: bool) -> Result<(), String> {
+    if path == root || !path.starts_with(root) {
+        return Err("Only items inside the Explorer root can be modified".into());
+    }
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if (if directory {
+        !metadata.is_dir()
+    } else {
+        !metadata.is_file()
+    }) || fs::canonicalize(path).ok().as_deref() != Some(path)
+    {
+        return Err(
+            "Item moved, changed type or became a symbolic link; refresh the Explorer".into(),
+        );
+    }
+    Ok(())
+}
+
+fn move_to_trash(
+    path: PathBuf,
+    root: &Path,
+    directory: bool,
+    cancel: &Cancellation,
+) -> Result<PathBuf, String> {
+    trash_target(&path, root, directory)?;
+    if cancel.stopped() {
+        return Err("Trash cancelled".into());
+    }
+    trash::delete(&path)
+        .map_err(|error| format!("Could not move {} to Trash: {error}", path.display()))?;
+    Ok(path)
+}
+
+fn creation_menu(
+    ui: &mut Ui,
+    parent: Option<&Path>,
+    enabled: bool,
+    contextual: bool,
+) -> Option<Command> {
+    for directory in [false, true] {
+        let label = match (directory, contextual) {
+            (false, false) => "New file…",
+            (true, false) => "New folder…",
+            (false, true) => "New file here…",
+            (true, true) => "New folder here…",
+        };
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            let parent = parent.map(|path| path.as_os_str().to_os_string());
+            ui.close_menu();
+            return Some(Command::Explorer(if directory {
+                ExplorerAction::PromptFolder(parent)
+            } else {
+                ExplorerAction::PromptFile(parent)
+            }));
+        }
+    }
+    None
 }
 
 impl Explorer {
@@ -279,12 +495,132 @@ impl Explorer {
         Ok(String::new())
     }
 
+    fn resolve_location(
+        &self,
+        path: Option<&std::ffi::OsStr>,
+        directory: bool,
+    ) -> Result<PathBuf, String> {
+        let root = self.root.as_ref().ok_or("Choose an Explorer root first")?;
+        let location = path.map_or_else(|| root.clone(), |path| root.join(path));
+        if directory && location == *root
+            || self
+                .entries
+                .iter()
+                .any(|entry| entry.path == location && (!directory || entry.directory))
+        {
+            Ok(location)
+        } else {
+            Err(format!(
+                "{} is not a visible Explorer {}",
+                location.display(),
+                if directory { "folder" } else { "item" }
+            ))
+        }
+    }
+
+    fn insert_group(&mut self, group: Vec<Entry>) {
+        let entry = &group[0];
+        let depth = entry.depth;
+        let parent = entry.path.parent().unwrap();
+        let start = if depth == 0 {
+            0
+        } else {
+            let Some(index) = self
+                .entries
+                .iter()
+                .position(|row| row.path == parent && row.expanded)
+            else {
+                return;
+            };
+            index + 1
+        };
+        let index = start
+            + self.entries[start..]
+                .iter()
+                .take_while(|row| {
+                    row.depth > depth
+                        || (row.depth == depth
+                            && row
+                                .directory
+                                .cmp(&entry.directory)
+                                .reverse()
+                                .then_with(|| row.path.cmp(&entry.path))
+                                .is_lt())
+                })
+                .count();
+        if self.entries.len() + group.len() <= MAX_VISIBLE_ENTRIES {
+            self.entries.splice(index..index, group);
+        } else {
+            self.limited = true;
+        }
+    }
+
+    fn apply_edit(&mut self, ctx: &egui::Context, edit: &ExplorerEdit) {
+        match edit {
+            ExplorerEdit::Created { path, directory } => {
+                let parent = path.parent().unwrap();
+                let depth = if self.root.as_deref() == Some(parent) {
+                    0
+                } else {
+                    let Some(row) = self.entries.iter().find(|row| row.path == parent) else {
+                        return;
+                    };
+                    if !row.expanded {
+                        if let Err(error) = self.scan(ctx, parent.to_path_buf(), row.depth + 1) {
+                            self.error = Some(error);
+                        }
+                        return;
+                    }
+                    row.depth + 1
+                };
+                self.insert_group(vec![Entry {
+                    path: path.clone(),
+                    depth,
+                    directory: *directory,
+                    expanded: false,
+                }]);
+            }
+            ExplorerEdit::Renamed { from, to } => {
+                let Some(index) = self.entries.iter().position(|row| row.path == *from) else {
+                    return;
+                };
+                let depth = self.entries[index].depth;
+                let count = 1 + self.entries[index + 1..]
+                    .iter()
+                    .take_while(|row| row.depth > depth)
+                    .count();
+                let group = self
+                    .entries
+                    .drain(index..index + count)
+                    .map(|mut row| {
+                        let relative = row
+                            .path
+                            .strip_prefix(from)
+                            .expect("nested row inside renamed folder");
+                        row.path = if relative.as_os_str().is_empty() {
+                            to.clone()
+                        } else {
+                            to.join(relative)
+                        };
+                        row
+                    })
+                    .collect();
+                self.insert_group(group);
+            }
+        }
+    }
+
     fn execute(
         &mut self,
         ctx: &egui::Context,
         current: &Document,
         action: ExplorerAction,
     ) -> Reply {
+        if (self.trashing.is_some() || self.mutation.is_some())
+            && !matches!(action, ExplorerAction::List)
+        {
+            return Err("Wait for the current Explorer operation".into());
+        }
         let root = match &action {
             ExplorerAction::Root(path) => Some(PathBuf::from(path)),
             ExplorerAction::FileFolder => Some(
@@ -305,6 +641,7 @@ impl Explorer {
                 return Err("Explorer root must be an absolute path".into());
             }
             self.opening = None;
+            self.pending_trash = None;
             self.input = root.to_string_lossy().into_owned();
             return self.scan(ctx, root, 0);
         }
@@ -327,6 +664,9 @@ impl Explorer {
             if self.directory.is_some() {
                 text.push_str("\nLoading folder…");
             }
+            if self.trashing.is_some() {
+                text.push_str("\nMoving an item to Trash…");
+            }
             if let Some(error) = &self.error {
                 let _ = write!(text, "\n{error}");
             }
@@ -336,11 +676,29 @@ impl Explorer {
         if self.directory.is_some() || self.opening.is_some() {
             return Err("Wait for the current Explorer operation".into());
         }
+        if let ExplorerAction::CreateFile(path) | ExplorerAction::CreateFolder(path) = &action {
+            let path = root.join(path);
+            let name = path.file_name().ok_or("Expected a file or folder name")?;
+            validate_entry_name(name)?;
+            let parent = path.parent().ok_or("Expected a parent folder")?;
+            self.resolve_location(Some(parent.as_os_str()), true)?;
+            let root = root.clone();
+            let directory = matches!(action, ExplorerAction::CreateFolder(_));
+            self.error = None;
+            self.mutation = Some(Job::start(ctx, move |cancel| {
+                create_entry(path, &root, directory, cancel)
+            })?);
+            return Ok(String::new());
+        }
         let path = match &action {
             ExplorerAction::Expand(path)
             | ExplorerAction::Collapse(path)
-            | ExplorerAction::Open(path) => root.join(path),
-            _ => unreachable!(),
+            | ExplorerAction::Open(path)
+            | ExplorerAction::CopyPath(path)
+            | ExplorerAction::RequestTrash(path)
+            | ExplorerAction::ConfirmTrash(path)
+            | ExplorerAction::Rename { path, .. } => root.join(path),
+            _ => return Err("This Explorer action requires the Synth window".into()),
         };
         let index = self
             .entries
@@ -350,6 +708,50 @@ impl Explorer {
         let row = &self.entries[index];
         self.error = None;
         match action {
+            ExplorerAction::Rename { name, .. } => {
+                validate_entry_name(&name)?;
+                let to = path.with_file_name(name);
+                if path == to {
+                    return Ok(String::new());
+                }
+                let root = root.clone();
+                let directory = row.directory;
+                self.mutation = Some(Job::start(ctx, move |cancel| {
+                    trash_target(&path, &root, directory)?;
+                    if cancel.stopped() {
+                        return Err("Rename cancelled".into());
+                    }
+                    rename_without_replace(&path, &to).map_err(|error| {
+                        format!(
+                            "Could not rename {} to {}: {error}",
+                            path.display(),
+                            to.display()
+                        )
+                    })?;
+                    Ok(ExplorerEdit::Renamed { from: path, to })
+                })?);
+                self.renaming = true;
+                Ok(String::new())
+            }
+            ExplorerAction::CopyPath(_) => {
+                ctx.copy_text(path.to_string_lossy().into_owned());
+                Ok(String::new())
+            }
+            ExplorerAction::RequestTrash(_) => {
+                self.pending_trash = Some(path);
+                Ok(String::new())
+            }
+            ExplorerAction::ConfirmTrash(_) => {
+                if self.pending_trash.take().as_ref() != Some(&path) {
+                    return Err("No matching Trash request is awaiting confirmation".into());
+                }
+                let root = root.clone();
+                let directory = row.directory;
+                self.trashing = Some(Job::start(ctx, move |cancel| {
+                    move_to_trash(path, &root, directory, cancel)
+                })?);
+                Ok(String::new())
+            }
             ExplorerAction::Expand(_) if row.directory && !row.expanded => {
                 self.scan(ctx, path, row.depth + 1)
             }
@@ -387,6 +789,19 @@ impl Explorer {
         }
     }
 
+    fn apply_trash(&mut self, result: Result<PathBuf, String>) -> Reply {
+        match result {
+            Ok(path) => {
+                self.entries.retain(|entry| !entry.path.starts_with(&path));
+                Ok(format!("Moved {} to Trash", path.display()))
+            }
+            Err(error) => {
+                self.error = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
     fn apply_directory(&mut self, result: Result<Directory, String>) {
         match result {
             Ok(mut listing) => {
@@ -408,42 +823,77 @@ impl Explorer {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, current: &Document, icons: bool) -> Option<Command> {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        current: &Document,
+        icons: bool,
+        icon_size: f32,
+    ) -> Option<Command> {
         if !icons {
             self.icons = None;
         }
-        ui.strong("Explorer");
+        let mut action = None;
+        let idle = self.directory.is_none()
+            && self.opening.is_none()
+            && self.trashing.is_none()
+            && self.mutation.is_none();
+        ui.horizontal(|ui| {
+            ui.strong("Explorer");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                icon_menu_button(ui, UiIcon::More, "Explorer actions", |ui| {
+                    if ui.button("Open folder…").clicked() {
+                        action = Some(Command::OpenFolderDialog);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            current.path.is_some(),
+                            egui::Button::new("Use active file’s folder"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Command::Explorer(ExplorerAction::FileFolder));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(idle && self.root.is_some(), egui::Button::new("Refresh"))
+                        .clicked()
+                    {
+                        action = Some(Command::Explorer(ExplorerAction::Refresh));
+                        ui.close_menu();
+                    }
+                });
+                ui.add_enabled_ui(idle && self.root.is_some(), |ui| {
+                    icon_menu_button(ui, UiIcon::Add, "New file or folder", |ui| {
+                        if let Some(command) = creation_menu(ui, None, true, false) {
+                            action = Some(command);
+                        }
+                    });
+                });
+            });
+        });
+        if self.root.is_none() && ui.button("Open folder…").clicked() {
+            action = Some(Command::OpenFolderDialog);
+        }
         let edit = ui.add(
             egui::TextEdit::singleline(&mut self.input)
                 .desired_width(ui.available_width())
-                .hint_text("Absolute folder path"),
+                .hint_text("Folder path · Enter to open"),
         );
         let submit = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let entered = PathBuf::from(&self.input);
-        let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            if (ui
-                .add_enabled(entered.is_absolute(), egui::Button::new("Open folder"))
-                .clicked()
-                || submit)
-                && entered.is_absolute()
-            {
-                action = Some(ExplorerAction::Root(entered.into_os_string()));
+        if submit {
+            let entered = PathBuf::from(&self.input);
+            if entered.is_absolute() {
+                action = Some(Command::Explorer(ExplorerAction::Root(
+                    entered.into_os_string(),
+                )));
+            } else {
+                self.error = Some("Enter an absolute path or choose a folder".into());
             }
-            if current.path.as_deref().and_then(Path::parent).is_some()
-                && ui.button("Use file folder").clicked()
-            {
-                action = Some(ExplorerAction::FileFolder);
-            }
-            if self.root.is_some() && ui.button("Refresh").clicked() {
-                action = Some(ExplorerAction::Refresh);
-            }
-        });
-        if let Some(root) = &self.root {
-            ui.add(egui::Label::new(root.display().to_string()).truncate())
-                .on_hover_text(root.display().to_string());
         }
-        if self.directory.is_some() || self.opening.is_some() {
+        ui.separator();
+        if !idle {
             ui.spinner();
         }
         if self.limited {
@@ -452,61 +902,214 @@ impl Explorer {
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        let row_height = ui.spacing().interact_size.y;
+        let row_height = if icons {
+            (icon_size + 4.0).max(22.0)
+        } else {
+            22.0
+        };
         let mut clicked = None;
         let available = ui.available_size();
-        let width = available.x;
-        egui::ScrollArea::vertical()
+        let mut last_row = None;
+        let scroll = egui::ScrollArea::vertical()
             .max_height(available.y.max(1.0))
             .auto_shrink([false, false])
             .show_rows(ui, row_height, self.entries.len(), |ui, rows| {
                 for index in rows {
                     let row = &self.entries[index];
                     ui.push_id(&row.path, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(row_height);
-                            ui.add_space(row.depth as f32 * 12.0);
-                            if icons && !row.directory {
-                                self.icons
-                                    .get_or_insert_with(Default::default)
-                                    .show(ui, &row.path, 16.0);
-                            }
-                            let name = row.path.file_name().unwrap_or_default().to_string_lossy();
-                            let caption = if row.directory {
-                                format!("{} {name}", if row.expanded { "▾" } else { "▸" })
+                        let name = row.path.file_name().unwrap_or_default().to_string_lossy();
+                        let selected = current.path.as_ref() == Some(&row.path);
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width().max(1.0), row_height),
+                            egui::Sense::click(),
+                        );
+                        if index + 1 == self.entries.len() {
+                            last_row = Some(rect.bottom());
+                        }
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                ui.is_enabled(),
+                                selected,
+                                name.as_ref(),
+                            )
+                        });
+                        let palette = ui.visuals();
+                        let widget = ui.style().interact(&response);
+                        let painter = ui.painter_at(rect);
+                        if selected || response.hovered() {
+                            painter.rect_filled(
+                                rect,
+                                3.0,
+                                if selected {
+                                    palette.selection.bg_fill
+                                } else {
+                                    widget.weak_bg_fill
+                                },
+                            );
+                        }
+                        let ink = if selected {
+                            palette.selection.stroke.color
+                        } else {
+                            widget.fg_stroke.color
+                        };
+                        let mut x =
+                            rect.left() + 4.0 + (row.depth as f32 * 13.0).min(rect.width() * 0.52);
+                        let icon_rect = |x, width| {
+                            egui::Rect::from_center_size(
+                                egui::pos2(x + width * 0.5, rect.center().y),
+                                egui::Vec2::splat(width),
+                            )
+                        };
+                        if row.directory {
+                            draw_icon(
+                                &painter,
+                                icon_rect(x, 12.0),
+                                if row.expanded {
+                                    UiIcon::Down
+                                } else {
+                                    UiIcon::Right
+                                },
+                                ink,
+                            );
+                        }
+                        x += 16.0;
+                        if icons {
+                            let icon = icon_rect(x, icon_size);
+                            if row.directory {
+                                draw_icon(
+                                    &painter,
+                                    icon,
+                                    if row.expanded {
+                                        UiIcon::FolderOpen
+                                    } else {
+                                        UiIcon::Folder
+                                    },
+                                    ink,
+                                );
                             } else {
-                                name.into_owned()
+                                let texture = self
+                                    .icons
+                                    .get_or_insert_with(Default::default)
+                                    .texture(ui.ctx(), &row.path);
+                                file_icons::paint(&painter, icon, texture);
+                            }
+                            x += icon_size + 5.0;
+                        }
+                        let mut job = egui::text::LayoutJob::simple(
+                            name.into_owned(),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            ink,
+                            (rect.right() - x - 4.0).max(0.0),
+                        );
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
+                        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                        let y = rect.center().y - galley.size().y / 2.0;
+                        painter.galley(egui::pos2(x, y), galley, ink);
+                        response.context_menu(|ui| {
+                            let path = || row.path.clone().into_os_string();
+                            if row.directory {
+                                if ui
+                                    .button(if row.expanded {
+                                        "Collapse folder"
+                                    } else {
+                                        "Expand folder"
+                                    })
+                                    .clicked()
+                                {
+                                    action = Some(Command::Explorer(if row.expanded {
+                                        ExplorerAction::Collapse(path())
+                                    } else {
+                                        ExplorerAction::Expand(path())
+                                    }));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Set as Explorer root").clicked() {
+                                    action = Some(Command::Explorer(ExplorerAction::Root(path())));
+                                    ui.close_menu();
+                                }
+                            } else if ui.button("Open").clicked() {
+                                action = Some(Command::Explorer(ExplorerAction::Open(path())));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            let parent = if row.directory {
+                                Some(row.path.as_path())
+                            } else {
+                                row.path.parent()
                             };
-                            let selected = current.path.as_ref() == Some(&row.path);
+                            if let Some(command) = creation_menu(ui, parent, idle, true) {
+                                action = Some(command);
+                            }
+                            if ui.add_enabled(idle, egui::Button::new("Rename…")).clicked() {
+                                action =
+                                    Some(Command::Explorer(ExplorerAction::PromptRename(path())));
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy path").clicked() {
+                                action = Some(Command::Explorer(ExplorerAction::CopyPath(path())));
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             if ui
-                                .add_sized(
-                                    [width.min(ui.available_width()).max(1.0), row_height],
-                                    egui::Button::new(caption).selected(selected).truncate(),
-                                )
-                                .on_hover_text(row.path.display().to_string())
+                                .add_enabled(idle, egui::Button::new("Move to Trash…"))
                                 .clicked()
                             {
-                                clicked = Some(index);
+                                action =
+                                    Some(Command::Explorer(ExplorerAction::RequestTrash(path())));
+                                ui.close_menu();
                             }
                         });
+                        if response
+                            .on_hover_text(row.path.display().to_string())
+                            .clicked()
+                        {
+                            clicked = Some(index);
+                        }
                     });
                 }
             });
+        let top = if self.entries.is_empty() {
+            Some(scroll.inner_rect.top())
+        } else {
+            last_row
+        };
+        if let Some(top) = top {
+            let mut background = scroll.inner_rect.intersect(ui.clip_rect());
+            background.min.y = background.min.y.max(top);
+            if background.is_positive() {
+                ui.interact(
+                    background,
+                    ui.id().with("explorer empty space"),
+                    egui::Sense::click(),
+                )
+                .context_menu(|ui| {
+                    if self.root.is_some() {
+                        if let Some(command) = creation_menu(ui, None, idle, false) {
+                            action = Some(command);
+                        }
+                    } else if ui.button("Open folder…").clicked() {
+                        action = Some(Command::OpenFolderDialog);
+                        ui.close_menu();
+                    }
+                });
+            }
+        }
         if let Some(index) = clicked
-            && self.directory.is_none()
-            && self.opening.is_none()
+            && idle
         {
             let row = &self.entries[index];
             let path = row.path.clone().into_os_string();
-            action = Some(if row.expanded {
+            action = Some(Command::Explorer(if row.expanded {
                 ExplorerAction::Collapse(path)
             } else if row.directory {
                 ExplorerAction::Expand(path)
             } else {
                 ExplorerAction::Open(path)
-            });
+            }));
         }
-        action.map(Command::Explorer)
+        action
     }
 }
 
@@ -682,6 +1285,15 @@ fn git(query: GitQuery, target: &Path, cancel: &Cancellation) -> Result<String, 
     }
     if query == GitQuery::Branch && status.code() == Some(1) {
         return Ok("Detached HEAD".into());
+    }
+    if status.code() == Some(128)
+        && std::env::var_os("GIT_DIR").is_none()
+        && !directory.ancestors().any(|parent| {
+            parent.join(".git").exists()
+                || (parent.join("HEAD").is_file() && parent.join("objects").is_dir())
+        })
+    {
+        return Ok("Not a Git repository".into());
     }
     if !status.success() {
         return Err(format!(
@@ -870,9 +1482,109 @@ pub struct Workspace {
     side: Option<Feature>,
     bottom: Option<Feature>,
     terminal_open: bool,
+    bottom_hidden: bool,
+    minimap: Option<Box<Minimap>>,
+    quick: Option<Box<Quick>>,
+    last_trash_result: Option<Reply>,
 }
 
 impl Workspace {
+    pub fn quick_is_open(&self) -> bool {
+        self.quick.is_some()
+    }
+
+    pub fn cancel_quick(&mut self) -> bool {
+        self.quick.take().is_some()
+    }
+
+    pub fn open_quick(
+        &mut self,
+        ctx: &egui::Context,
+        config: &Config,
+        document: &Document,
+        files: bool,
+    ) -> Reply {
+        if files && !config.workspace.quick_open {
+            return Err("Enable workspace.quick_open to find project files".into());
+        }
+        if !files && !config.workspace.command_palette {
+            return Err("Enable workspace.command_palette to find editor commands".into());
+        }
+        let chosen = self
+            .explorer
+            .as_ref()
+            .and_then(|explorer| explorer.root.clone());
+        let search_parent = chosen.is_none();
+        let root = chosen.or_else(|| {
+            document
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        });
+        self.quick = Some(Box::new(Quick::new(ctx, root, files, search_parent)));
+        Ok(String::new())
+    }
+
+    pub fn show_quick(&mut self, ctx: &egui::Context, config: &Config) -> Option<Command> {
+        let quick = self.quick.as_mut()?;
+        let (action, close) = quick.show(ctx, config);
+        if close || action.is_some() {
+            self.quick = None;
+        }
+        action
+    }
+
+    pub fn take_trash_result(&mut self) -> Option<Reply> {
+        self.last_trash_result.take()
+    }
+
+    pub fn explorer_location(
+        &self,
+        path: Option<&std::ffi::OsStr>,
+        directory: bool,
+    ) -> Result<PathBuf, String> {
+        self.explorer
+            .as_ref()
+            .ok_or("Choose an Explorer root first")?
+            .resolve_location(path, directory)
+    }
+
+    pub fn rename_in_progress(&self) -> bool {
+        self.explorer
+            .as_ref()
+            .is_some_and(|explorer| explorer.renaming)
+    }
+
+    pub fn poll_explorer_edit(
+        &mut self,
+        ctx: &egui::Context,
+        enabled: bool,
+    ) -> Option<Result<ExplorerEdit, String>> {
+        let explorer = self.explorer.as_mut()?;
+        let result = poll(&mut explorer.mutation)?;
+        explorer.renaming = false;
+        match &result {
+            Ok(edit) if enabled => explorer.apply_edit(ctx, edit),
+            Err(error) if enabled => explorer.error = Some(error.clone()),
+            _ => {}
+        }
+        if !enabled {
+            self.explorer = None;
+        }
+        Some(result)
+    }
+
+    pub fn pending_trash(&self) -> Option<&Path> {
+        self.explorer.as_ref()?.pending_trash.as_deref()
+    }
+
+    pub fn cancel_trash(&mut self) {
+        if let Some(explorer) = &mut self.explorer {
+            explorer.pending_trash = None;
+        }
+    }
+
     pub fn explorer(
         &mut self,
         ctx: &egui::Context,
@@ -905,9 +1617,14 @@ impl Workspace {
             PanelView::Problems => Feature::Problems,
             PanelView::Output => Feature::Output,
             PanelView::Terminal => return Ok(String::new()),
+            PanelView::Hide => {
+                self.bottom_hidden = true;
+                return Ok(String::new());
+            }
         };
         Self::require_placed(config, feature)?;
         self.bottom = Some(feature);
+        self.bottom_hidden = false;
         Ok(String::new())
     }
 
@@ -1001,7 +1718,22 @@ impl Workspace {
                 *slot = None;
             }
         }
-        reconcile(settings.explorer, &mut self.explorer);
+        if self.quick.as_ref().is_some_and(|quick| {
+            if quick.files {
+                !settings.quick_open
+            } else {
+                !settings.command_palette
+            }
+        }) {
+            self.quick = None;
+        }
+        if !self
+            .explorer
+            .as_ref()
+            .is_some_and(|explorer| explorer.mutation.is_some())
+        {
+            reconcile(settings.explorer, &mut self.explorer);
+        }
         reconcile(settings.outline, &mut self.outline);
         reconcile(
             settings.problems || settings.diagnostic_status,
@@ -1011,6 +1743,10 @@ impl Workspace {
         reconcile(settings.timeline, &mut self.timeline);
         reconcile(settings.git_branch, &mut self.git_branch);
         reconcile(settings.output, &mut self.output);
+        reconcile(
+            settings.minimap && settings.minimap_syntax_colors,
+            &mut self.minimap,
+        );
         if !settings.activity || self.side.is_some_and(|feature| !settings.enabled(feature)) {
             self.side = None;
         }
@@ -1020,6 +1756,7 @@ impl Workspace {
                 .is_some_and(|feature| !settings.enabled(feature))
         {
             self.bottom = None;
+            self.bottom_hidden = false;
         }
     }
 
@@ -1062,6 +1799,13 @@ impl Workspace {
                 }
             }
         }
+        let trashed = self.explorer.as_mut().and_then(|explorer| {
+            let result = poll(&mut explorer.trashing)?;
+            Some(explorer.apply_trash(result))
+        });
+        if let Some(reply) = trashed {
+            self.last_trash_result = Some(reply);
+        }
         let explorer = self.explorer.as_mut()?;
         if let Some(result) = poll(&mut explorer.directory) {
             explorer.apply_directory(result);
@@ -1088,7 +1832,7 @@ impl Workspace {
             }) == Some(feature);
         }
         if BOTTOM.contains(&feature) && config.workspace.panel_tabs && placed(Feature::PanelTabs) {
-            return !self.terminal_open
+            return !self.bottom_hidden
                 && self.bottom.filter(|&feature| placed(feature)).or_else(|| {
                     BOTTOM
                         .iter()
@@ -1097,6 +1841,25 @@ impl Workspace {
                 }) == Some(feature);
         }
         true
+    }
+
+    pub fn status_items(
+        &mut self,
+        ui: &mut Ui,
+        document: &Document,
+        config: &Config,
+        enabled: bool,
+    ) -> Vec<Command> {
+        ui.add_enabled_ui(enabled, |ui| {
+            let mut events = Vec::new();
+            for &feature in STATUS {
+                if self.visible(feature, config) && ui.available_width() > 52.0 {
+                    events.extend(self.show(feature, ui, document, config));
+                }
+            }
+            events
+        })
+        .inner
     }
 
     pub fn show_default(
@@ -1108,25 +1871,48 @@ impl Workspace {
     ) -> Vec<Command> {
         let mut events = Vec::new();
         for &(dock, size, features) in DEFAULT_DOCKS {
+            if config.interface.show_status_bar && features == STATUS {
+                continue;
+            }
+            if config.workspace.panel_tabs && BOTTOM.contains(&features[0]) {
+                continue;
+            }
             if !features
                 .iter()
                 .any(|&feature| self.visible(feature, config))
             {
                 continue;
             }
-            let size = size.min((dock.span(ctx.available_rect()) - 64.0).max(0.0));
+            let bottom = BOTTOM.contains(&features[0]);
+            let explorer = features[0] == Feature::Explorer;
+            let size = if bottom {
+                config.workspace.bottom_panel_height
+            } else if explorer {
+                config.workspace.explorer_width
+            } else {
+                size
+            };
+            let configured_size = size;
+            let max = (dock.span(ctx.available_rect()) - 80.0).max(0.0);
+            let size = size.min(max);
             if size < 12.0 {
                 continue;
             }
             let frame = egui::Frame::NONE
                 .fill(config.palette().surface_container)
                 .inner_margin(5);
-            dock.show(
+            dock.show_sized(
                 ctx,
-                egui::Id::new(("workspace", features[0])),
+                egui::Id::new(("workspace", features[0], configured_size.to_bits())),
                 size,
                 frame,
                 false,
+                if explorer && config.workspace.explorer_resizable && max > 140.0 {
+                    Some(140.0..=max.min(640.0))
+                } else {
+                    (bottom && config.workspace.bottom_panel_resizable && max > 72.0)
+                        .then(|| 72.0..=max.min(640.0))
+                },
                 |ui| {
                     ui.add_enabled_ui(enabled, |ui| {
                         let mut show = |ui: &mut Ui| {
@@ -1136,7 +1922,7 @@ impl Workspace {
                                 }
                             }
                         };
-                        if dock.horizontal() && !BOTTOM.contains(&features[0]) {
+                        if dock.horizontal() && !bottom {
                             ui.horizontal(show);
                         } else {
                             show(ui);
@@ -1145,7 +1931,78 @@ impl Workspace {
                 },
             );
         }
+        if config.workspace.panel_tabs {
+            let selected = BOTTOM
+                .iter()
+                .copied()
+                .find(|&feature| self.visible(feature, config));
+            let max = (ctx.available_rect().height() - 80.0).max(0.0);
+            let size = if selected.is_some() {
+                config.workspace.bottom_panel_height
+            } else {
+                34.0
+            };
+            if max >= 34.0 {
+                let frame = egui::Frame::NONE
+                    .fill(config.palette().surface_container)
+                    .inner_margin(5);
+                Dock::Bottom.show_sized(
+                    ctx,
+                    egui::Id::new(("workspace bottom", size.to_bits())),
+                    size.min(max),
+                    frame,
+                    false,
+                    (selected.is_some() && config.workspace.bottom_panel_resizable && max > 72.0)
+                        .then(|| 72.0..=max.min(640.0)),
+                    |ui| {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            events.extend(self.show(Feature::PanelTabs, ui, document, config));
+                            if let Some(feature) = selected {
+                                ui.separator();
+                                egui::ScrollArea::vertical()
+                                    .id_salt(feature)
+                                    .auto_shrink([false, false])
+                                    .stick_to_bottom(feature == Feature::Output)
+                                    .show(ui, |ui| {
+                                        events.extend(self.show(feature, ui, document, config));
+                                    });
+                            }
+                        });
+                    },
+                );
+            }
+        }
         events
+    }
+
+    pub fn show_default_minimap(
+        &mut self,
+        ctx: &egui::Context,
+        document: &Document,
+        config: &Config,
+        enabled: bool,
+    ) -> Option<Command> {
+        if !self.visible(Feature::Minimap, config) || ctx.available_rect().width() < 220.0 {
+            return None;
+        }
+        let mut action = None;
+        Dock::Right.show(
+            ctx,
+            egui::Id::new("editor minimap"),
+            88.0,
+            egui::Frame::NONE
+                .fill(config.palette().surface)
+                .inner_margin(4),
+            false,
+            |ui| {
+                action = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        self.show(Feature::Minimap, ui, document, config)
+                    })
+                    .inner;
+            },
+        );
+        action
     }
 
     pub fn show(
@@ -1158,25 +2015,39 @@ impl Workspace {
         let placed = |feature| Self::placed(config, feature);
         match feature {
             Feature::Activity => {
-                for (side, view) in [
-                    (Feature::Explorer, ActivityView::Explorer),
-                    (Feature::Outline, ActivityView::Outline),
-                    (Feature::SourceControl, ActivityView::SourceControl),
-                    (Feature::Timeline, ActivityView::Timeline),
+                for (side, view, icon) in [
+                    (Feature::Explorer, ActivityView::Explorer, UiIcon::Folder),
+                    (Feature::Outline, ActivityView::Outline, UiIcon::Outline),
+                    (
+                        Feature::SourceControl,
+                        ActivityView::SourceControl,
+                        UiIcon::Branch,
+                    ),
+                    (Feature::Timeline, ActivityView::Timeline, UiIcon::Clock),
                 ] {
                     if config.workspace.enabled(side)
                         && placed(side)
-                        && ui
-                            .selectable_label(self.visible(side, config), side.label())
-                            .clicked()
+                        && icon_button(ui, icon, side.label(), self.visible(side, config)).clicked()
                     {
                         return Some(Command::Activity(view));
                     }
                 }
-                if config.interface.enable_search_and_replace && ui.button("Search").clicked() {
+                if config.interface.enable_search_and_replace
+                    && icon_button(ui, UiIcon::Search, "Search", false).clicked()
+                {
                     return Some(Command::ToggleSearch);
                 }
-                if ui.button("Settings").clicked() {
+                if config.workspace.quick_open
+                    && icon_button(ui, UiIcon::QuickFile, "Quick open files", false).clicked()
+                {
+                    return Some(Command::QuickOpen);
+                }
+                if config.workspace.command_palette
+                    && icon_button(ui, UiIcon::TerminalPrompt, "Command palette", false).clicked()
+                {
+                    return Some(Command::CommandPalette);
+                }
+                if icon_button(ui, UiIcon::Settings, "Settings", false).clicked() {
                     return Some(Command::ConfigEdit);
                 }
             }
@@ -1185,6 +2056,7 @@ impl Workspace {
                     ui,
                     document,
                     config.interface.show_file_icons,
+                    config.interface.file_icon_size,
                 );
             }
             Feature::Split => {
@@ -1346,14 +2218,22 @@ impl Workspace {
                                 .selectable_label(self.visible(panel, config), panel.label())
                                 .clicked()
                         {
-                            action = Some(Command::Panel(view));
+                            action = Some(Command::Panel(if self.visible(panel, config) {
+                                PanelView::Hide
+                            } else {
+                                view
+                            }));
                         }
                     }
                     if ui
                         .selectable_label(self.terminal_open, "Terminal")
                         .clicked()
                     {
-                        action = Some(Command::Panel(PanelView::Terminal));
+                        action = Some(if self.terminal_open {
+                            Command::HideTerminal
+                        } else {
+                            Command::Panel(PanelView::Terminal)
+                        });
                     }
                 });
                 return action;
@@ -1367,19 +2247,29 @@ impl Workspace {
                     }
                 });
                 if let Some(output) = &self.output {
-                    egui::ScrollArea::vertical()
-                        .max_height(ui.available_height())
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for (message, is_error) in output.iter() {
-                                let color = if *is_error {
-                                    ui.visuals().error_fg_color
-                                } else {
-                                    ui.visuals().text_color()
-                                };
-                                ui.colored_label(color, message);
-                            }
-                        });
+                    let contents = |ui: &mut Ui| {
+                        for (message, is_error) in output.iter() {
+                            let color = if *is_error {
+                                ui.visuals().error_fg_color
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(message).color(color).monospace(),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    };
+                    if config.layout.is_some() {
+                        egui::ScrollArea::vertical()
+                            .max_height(ui.available_height())
+                            .stick_to_bottom(true)
+                            .show(ui, contents);
+                    } else {
+                        contents(ui);
+                    }
                 } else {
                     ui.label("Command messages appear here");
                 }
@@ -1396,10 +2286,178 @@ impl Workspace {
             Feature::Language => {
                 ui.label(language(document));
             }
-            Feature::Minimap => return minimap(ui, document),
+            Feature::Minimap => {
+                let palette = config.palette();
+                let colors = if config.workspace.minimap_syntax_colors
+                    && config.interface.syntax_highlighting
+                {
+                    let state = self.minimap.get_or_insert_with(Default::default);
+                    state.colors(ui.ctx(), document, palette)
+                } else {
+                    self.minimap = None;
+                    None
+                };
+                return minimap(ui, document, colors, palette);
+            }
             Feature::Completion => {}
         }
         None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UiIcon {
+    Add,
+    More,
+    Folder,
+    FolderOpen,
+    Right,
+    Down,
+    Outline,
+    Branch,
+    Clock,
+    Search,
+    Settings,
+    QuickFile,
+    TerminalPrompt,
+}
+
+fn icon_menu_button(ui: &mut Ui, icon: UiIcon, label: &str, menu: impl FnOnce(&mut Ui)) {
+    let response = egui::menu::menu_custom_button(
+        ui,
+        egui::Button::new("").min_size(egui::vec2(23.0, 20.0)),
+        menu,
+    )
+    .response;
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let rect = egui::Rect::from_center_size(response.rect.center(), egui::Vec2::splat(15.0));
+    draw_icon(
+        ui.painter(),
+        rect,
+        icon,
+        ui.style().interact(&response).fg_stroke.color,
+    );
+    response.on_hover_text(label);
+}
+
+fn icon_button(ui: &mut Ui, icon: UiIcon, label: &str, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(27.0, 26.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+    });
+    let widget = ui.style().interact(&response);
+    let visual = ui.visuals();
+    if selected || response.hovered() || response.has_focus() {
+        let fill = if selected {
+            visual.selection.bg_fill
+        } else {
+            widget.weak_bg_fill
+        };
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let ink = if selected {
+        visual.selection.stroke.color
+    } else {
+        widget.fg_stroke.color
+    };
+    draw_icon(ui.painter(), rect.shrink(3.0), icon, ink);
+    response.on_hover_text(label)
+}
+
+fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: UiIcon, color: egui::Color32) {
+    let point = |x, y| {
+        egui::pos2(
+            rect.left() + rect.width() * x,
+            rect.top() + rect.height() * y,
+        )
+    };
+    let stroke = egui::Stroke::new(1.45_f32, color);
+    let path = |points: &[(f32, f32)]| {
+        painter.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| point(x, y)).collect(),
+            stroke,
+        ));
+    };
+    let circle = |x, y, radius| {
+        painter.circle_stroke(point(x, y), rect.width() * radius, stroke);
+    };
+    match icon {
+        UiIcon::Add => {
+            path(&[(0.20, 0.50), (0.80, 0.50)]);
+            path(&[(0.50, 0.20), (0.50, 0.80)]);
+        }
+        UiIcon::More => {
+            for x in [0.20, 0.50, 0.80] {
+                painter.circle_filled(point(x, 0.50), 1.25, color);
+            }
+        }
+        UiIcon::Folder | UiIcon::FolderOpen => {
+            path(&[
+                (0.10, 0.82),
+                (0.10, 0.30),
+                (0.39, 0.30),
+                (0.50, 0.42),
+                (0.88, 0.42),
+                (0.88, 0.82),
+                (0.10, 0.82),
+            ]);
+            if matches!(icon, UiIcon::FolderOpen) {
+                path(&[(0.10, 0.82), (0.24, 0.57), (0.98, 0.57), (0.88, 0.82)]);
+            }
+        }
+        UiIcon::Right => path(&[(0.35, 0.21), (0.66, 0.50), (0.35, 0.79)]),
+        UiIcon::Down => path(&[(0.21, 0.35), (0.50, 0.66), (0.79, 0.35)]),
+        UiIcon::Outline => {
+            for y in [0.26, 0.50, 0.74] {
+                path(&[(0.22, y), (0.28, y)]);
+                path(&[(0.42, y), (0.80, y)]);
+            }
+        }
+        UiIcon::Branch => {
+            circle(0.28, 0.23, 0.10);
+            circle(0.28, 0.78, 0.10);
+            circle(0.75, 0.26, 0.10);
+            path(&[(0.28, 0.34), (0.28, 0.67)]);
+            path(&[(0.75, 0.37), (0.69, 0.49), (0.54, 0.55), (0.29, 0.55)]);
+        }
+        UiIcon::Clock => {
+            circle(0.50, 0.50, 0.34);
+            path(&[(0.50, 0.28), (0.50, 0.51), (0.66, 0.60)]);
+        }
+        UiIcon::Search => {
+            circle(0.44, 0.43, 0.25);
+            path(&[(0.63, 0.62), (0.85, 0.84)]);
+        }
+        UiIcon::QuickFile => {
+            path(&[
+                (0.20, 0.12),
+                (0.59, 0.12),
+                (0.78, 0.33),
+                (0.78, 0.86),
+                (0.20, 0.86),
+                (0.20, 0.12),
+            ]);
+            path(&[(0.59, 0.12), (0.59, 0.34), (0.78, 0.34)]);
+            path(&[(0.33, 0.56), (0.65, 0.56)]);
+            path(&[(0.33, 0.72), (0.55, 0.72)]);
+        }
+        UiIcon::TerminalPrompt => {
+            path(&[(0.20, 0.27), (0.41, 0.50), (0.20, 0.72)]);
+            path(&[(0.51, 0.74), (0.83, 0.74)]);
+        }
+        UiIcon::Settings => {
+            circle(0.50, 0.50, 0.13);
+            let cog: Vec<_> = (0..=24)
+                .map(|i| {
+                    let angle = std::f32::consts::TAU * i as f32 / 24.0;
+                    let radius = if i % 4 < 2 { 0.41 } else { 0.31 };
+                    (0.50 + radius * angle.cos(), 0.50 + radius * angle.sin())
+                })
+                .collect();
+            path(&cog);
+        }
     }
 }
 
@@ -1426,7 +2484,381 @@ fn language(document: &Document) -> &'static str {
     }
 }
 
-fn minimap(ui: &mut Ui, document: &Document) -> Option<Command> {
+const QUICK_FILES_LIMIT: usize = 12_000;
+const QUICK_SCAN_LIMIT: usize = 36_000;
+const QUICK_RESULTS_LIMIT: usize = 50;
+
+struct QuickFile {
+    path: PathBuf,
+    display: String,
+    search: String,
+    name_start: usize,
+}
+
+struct QuickIndex {
+    root: PathBuf,
+    files: Vec<QuickFile>,
+    limited: bool,
+}
+
+fn index_files(
+    start: PathBuf,
+    search_parent: bool,
+    cancel: &Cancellation,
+) -> Result<QuickIndex, String> {
+    let root = if search_parent {
+        start
+            .ancestors()
+            .find(|ancestor| ancestor.join(".git").exists())
+            .map_or_else(|| start.clone(), Path::to_path_buf)
+    } else {
+        start
+    };
+    let mut result = QuickIndex {
+        root: root.clone(),
+        files: Vec::new(),
+        limited: false,
+    };
+    let mut dirs = vec![(root.clone(), 0)];
+    let mut visited = 0;
+    while let Some((dir, depth)) = dirs.pop() {
+        if cancel.stopped() {
+            break;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if dir == root => return Err(format!("{}: {error}", dir.display())),
+            Err(_) => continue,
+        };
+        for entry in entries {
+            if cancel.stopped() {
+                return Ok(result);
+            }
+            visited += 1;
+            if visited > QUICK_SCAN_LIMIT || result.files.len() >= QUICK_FILES_LIMIT {
+                result.limited = true;
+                return Ok(result);
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if !matches!(
+                    name.as_ref(),
+                    "target" | "node_modules" | "dist" | "build" | "vendor" | "__pycache__"
+                ) {
+                    if depth < 24 {
+                        dirs.push((path, depth + 1));
+                    } else {
+                        result.limited = true;
+                    }
+                }
+            } else if kind.is_file() {
+                let display = path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let search = display.to_lowercase();
+                let name_start = search.rfind('/').map_or(0, |index| index + 1);
+                result.files.push(QuickFile {
+                    path,
+                    display,
+                    search,
+                    name_start,
+                });
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn quick_score(label: &str, name_start: usize, query: &str) -> Option<usize> {
+    let name = &label[name_start..];
+    if name == query {
+        return Some(0);
+    }
+    if name.starts_with(query) {
+        return Some(100 + name.len().min(99));
+    }
+    if let Some(position) = name.find(query) {
+        return Some(200 + position.min(99));
+    }
+    if let Some(position) = label.find(query) {
+        return Some(300 + position.min(99));
+    }
+    let mut positions = label.char_indices();
+    let mut first = None;
+    let mut last = 0;
+    for ch in query.chars() {
+        let (position, _) = positions.find(|&(_, candidate)| candidate == ch)?;
+        first.get_or_insert(position);
+        last = position;
+    }
+    Some(400 + (last - first.unwrap_or(0)))
+}
+
+struct Quick {
+    files: bool,
+    query: String,
+    selected: usize,
+    focus: bool,
+    indexing: Option<Job<QuickIndex>>,
+    index: Option<Result<QuickIndex, String>>,
+    matches: Vec<usize>,
+    last_query: Option<String>,
+}
+
+impl Quick {
+    fn new(ctx: &egui::Context, root: Option<PathBuf>, files: bool, search_parent: bool) -> Self {
+        let mut quick = Self {
+            files,
+            query: String::new(),
+            selected: 0,
+            focus: true,
+            indexing: None,
+            index: None,
+            matches: Vec::new(),
+            last_query: None,
+        };
+        if files && let Some(root) = root {
+            match Job::start(ctx, move |cancel| index_files(root, search_parent, cancel)) {
+                Ok(job) => quick.indexing = Some(job),
+                Err(error) => quick.index = Some(Err(error)),
+            }
+        }
+        quick
+    }
+
+    fn show(&mut self, ctx: &egui::Context, config: &Config) -> (Option<Command>, bool) {
+        if let Some(result) = poll(&mut self.indexing) {
+            self.index = Some(result);
+            self.last_query = None;
+        }
+        let mut commands = Vec::new();
+        if !self.files {
+            commands.extend([
+                ("New document", Command::New),
+                ("Open file…", Command::OpenDialog),
+                ("Save file", Command::Save),
+                ("Next tab", Command::NextTab),
+                ("Previous tab", Command::PreviousTab),
+                ("Toggle terminal", Command::ToggleTerminal),
+                ("Edit settings", Command::ConfigEdit),
+                ("Reload settings", Command::ConfigReload),
+                ("Split editor right", Command::Split(false)),
+                ("Split editor down", Command::Split(true)),
+                ("Close editor split", Command::SplitClose),
+            ]);
+            if config.workspace.quick_open {
+                commands.push(("Quick open project files…", Command::QuickOpen));
+            }
+            if config.workspace.explorer {
+                commands.push(("Choose project folder…", Command::OpenFolderDialog));
+            }
+            if config.interface.enable_search_and_replace {
+                commands.push(("Find in file", Command::ToggleSearch));
+            }
+            if config.workspace.panel_tabs {
+                if config.workspace.problems {
+                    commands.push(("Show Problems", Command::Panel(PanelView::Problems)));
+                }
+                if config.workspace.output {
+                    commands.push(("Show Output", Command::Panel(PanelView::Output)));
+                }
+                commands.push(("Hide bottom panel", Command::Panel(PanelView::Hide)));
+            }
+        }
+        let title = if self.files {
+            "Quick Open"
+        } else {
+            "Command Palette"
+        };
+        let response = egui::Modal::new(egui::Id::new("workspace quick input")).show(ctx, |ui| {
+            let width = (ctx.screen_rect().width() - 52.0).clamp(180.0, 620.0);
+            ui.set_width(width);
+            ui.strong(title);
+            if let Some(Ok(index)) = &self.index {
+                let path = index.root.display().to_string();
+                ui.add(egui::Label::new(egui::RichText::new(&path).small()).truncate())
+                    .on_hover_text(path);
+            }
+            let (up, down, enter) = ui.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                )
+            });
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .char_limit(180)
+                    .desired_width(width)
+                    .hint_text(if self.files {
+                        "Type a file name or path…"
+                    } else {
+                        "Type a command…"
+                    }),
+            );
+            if std::mem::take(&mut self.focus) {
+                edit.request_focus();
+            }
+            let query = self.query.trim().to_lowercase();
+            let index = self.index.as_ref().and_then(|index| index.as_ref().ok());
+            if !self.files || self.last_query.as_ref() != Some(&query) {
+                let mut found = Vec::new();
+                if let Some(index) = index {
+                    for (i, file) in index.files.iter().enumerate() {
+                        let score = if query.is_empty() {
+                            Some(file.search.bytes().filter(|&ch| ch == b'/').count())
+                        } else {
+                            quick_score(&file.search, file.name_start, &query)
+                        };
+                        if let Some(score) = score {
+                            found.push((score, i));
+                        }
+                    }
+                    found.sort_unstable_by(|&(a, i), &(b, j)| {
+                        (a, &index.files[i].search).cmp(&(b, &index.files[j].search))
+                    });
+                } else if !self.files {
+                    for (i, (name, _)) in commands.iter().enumerate() {
+                        if let Some(score) = if query.is_empty() {
+                            Some(i)
+                        } else {
+                            quick_score(&name.to_lowercase(), 0, &query)
+                        } {
+                            found.push((score, i));
+                        }
+                    }
+                    found.sort_unstable();
+                }
+                found.truncate(QUICK_RESULTS_LIMIT);
+                self.matches = found.into_iter().map(|(_, i)| i).collect();
+                if self.last_query.as_ref() != Some(&query) {
+                    self.selected = 0;
+                }
+                self.last_query = Some(query);
+            }
+            if self.files && self.index.is_none() {
+                if self.indexing.is_some() {
+                    ui.spinner();
+                    ui.label("Reading project files…");
+                } else {
+                    ui.label("Choose a project folder or open a file to begin.");
+                    if config.workspace.explorer && ui.button("Choose folder…").clicked() {
+                        return Some(Command::OpenFolderDialog);
+                    }
+                    if ui.button("Open file…").clicked() {
+                        return Some(Command::OpenDialog);
+                    }
+                }
+                return None;
+            }
+            if let Some(Err(error)) = &self.index {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                return None;
+            }
+            if self.matches.is_empty() {
+                ui.label("No matches");
+                return None;
+            }
+            let last = self.matches.len() - 1;
+            self.selected = self.selected.min(last);
+            if down {
+                self.selected = (self.selected + 1).min(last);
+            }
+            if up {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            let action = |index_number: usize| {
+                if let Some(index) = index {
+                    Command::Open(index.files[index_number].path.clone().into_os_string())
+                } else {
+                    commands[index_number].1.clone()
+                }
+            };
+            if enter {
+                return Some(action(self.matches[self.selected]));
+            }
+            let mut clicked = None;
+            egui::ScrollArea::vertical()
+                .max_height((ctx.screen_rect().height() * 0.45).max(62.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (row, &i) in self.matches.iter().enumerate() {
+                        let label = if let Some(index) = index {
+                            &index.files[i].display
+                        } else {
+                            commands[i].0
+                        };
+                        let response = ui.add(
+                            egui::Button::new(label)
+                                .selected(self.selected == row)
+                                .truncate(),
+                        );
+                        if self.selected == row && (up || down) {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
+                            clicked = Some(action(i));
+                        }
+                    }
+                });
+            if index.is_some_and(|index| index.limited) {
+                ui.small("Project scan limit reached; showing indexed files only.");
+            }
+            ui.small("↑ ↓ Select    Enter Open    Esc Close");
+            clicked
+        });
+        let close = response.should_close();
+        (response.inner, close)
+    }
+}
+
+type MiniRows = Vec<Vec<(usize, usize, egui::Color32)>>;
+
+#[derive(Default)]
+struct Minimap {
+    palette: Option<Palette>,
+    analysis: Analysis<MiniRows>,
+}
+
+impl Minimap {
+    fn colors(
+        &mut self,
+        ctx: &egui::Context,
+        document: &Document,
+        palette: Palette,
+    ) -> Option<&MiniRows> {
+        if self.palette != Some(palette) {
+            self.palette = Some(palette);
+            self.analysis = Analysis::default();
+        }
+        let path = document.path.clone();
+        self.analysis
+            .refresh(ctx, document, true, move |text, cancel| {
+                crate::editor::minimap_colors(path.as_deref(), text, palette, || cancel.stopped())
+            });
+        self.analysis.result.as_ref()?.as_ref().ok()
+    }
+}
+
+fn minimap(
+    ui: &mut Ui,
+    document: &Document,
+    colors: Option<&MiniRows>,
+    palette: Palette,
+) -> Option<Command> {
     let (response, painter) = ui.allocate_painter(
         ui.available_size().max(egui::Vec2::splat(1.0)),
         egui::Sense::click_and_drag(),
@@ -1437,9 +2869,9 @@ fn minimap(ui: &mut Ui, document: &Document) -> Option<Command> {
     }
     let rows = document.line_count();
     let samples = rows.min((rect.height() / 2.0) as usize).clamp(1, 512);
-    let step = rect.height() / samples as f32;
+    let step = (rect.height() / samples as f32).min(3.0);
     let cell = (rect.width() / 80.0).min(1.8);
-    let ink = ui.visuals().weak_text_color().gamma_multiply(0.65);
+    let ink = palette.surface.lerp_to_gamma(palette.on_surface, 0.60);
     let cursor = (document.position().0 - 1) * samples / rows;
     painter.rect_filled(
         egui::Rect::from_min_size(
@@ -1447,28 +2879,43 @@ fn minimap(ui: &mut Ui, document: &Document) -> Option<Command> {
             egui::vec2(rect.width(), step.max(2.0)),
         ),
         0.0,
-        ui.visuals().selection.bg_fill,
+        palette.primary_container,
     );
     for sample in 0..samples {
         let y = rect.top() + (sample as f32 + 0.5) * step;
-        let line = document.line_text(sample * rows / samples);
-        let mut start = None;
-        for (column, ch) in line.chars().take(80).chain([' ']).enumerate() {
-            if !ch.is_whitespace() {
-                start.get_or_insert(column);
-            } else if let Some(start) = start.take() {
-                painter.hline(
-                    (rect.left() + start as f32 * cell)..=(rect.left() + column as f32 * cell),
-                    y,
-                    egui::Stroke::new(step.min(1.5), ink),
-                );
+        let row = sample * rows / samples;
+        let draw = |start: usize, end: usize, ink| {
+            painter.hline(
+                (rect.left() + start as f32 * cell)..=(rect.left() + end as f32 * cell),
+                y,
+                egui::Stroke::new(step.min(1.6), ink),
+            );
+        };
+        if let Some(spans) = colors.and_then(|rows| rows.get(row)) {
+            for &(start, end, color) in spans {
+                draw(start, end, color);
+            }
+        } else {
+            let mut start = None;
+            for (column, ch) in document
+                .line_text(row)
+                .chars()
+                .take(80)
+                .chain([' '])
+                .enumerate()
+            {
+                if !ch.is_whitespace() {
+                    start.get_or_insert(column);
+                } else if let Some(start) = start.take() {
+                    draw(start, column, ink);
+                }
             }
         }
     }
     if (response.clicked() || response.dragged())
         && let Some(position) = response.interact_pointer_pos()
     {
-        let fraction = ((position.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let fraction = ((position.y - rect.top()) / (step * samples as f32)).clamp(0.0, 1.0);
         return Some(Command::Goto {
             line: ((fraction * rows as f32) as usize).min(rows - 1) + 1,
             column: 1,
@@ -1503,6 +2950,424 @@ mod tests {
             egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| position(shape, text)),
             _ => None,
         }
+    }
+
+    #[test]
+    fn explorer_creates_and_renames_without_overwriting_or_losing_live_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("existing.txt"), "keep").unwrap();
+        let settings = base.join("config.toml");
+        fs::write(
+            &settings,
+            "[editor]\nrecover_unsaved_documents = false\n[workspace]\nexplorer = true",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Synth::new(&ctx, base.join("synth-test"), settings);
+        let run = |app: &mut Synth, action| app.execute(&ctx, Command::Explorer(action));
+        run(
+            &mut app,
+            ExplorerAction::Root(root.clone().into_os_string()),
+        )
+        .unwrap();
+        until(|| {
+            app.poll_workspace(&ctx);
+            app.workspace
+                .explorer
+                .as_ref()
+                .is_some_and(|explorer| explorer.directory.is_none())
+        });
+        let finish = |app: &mut Synth| {
+            until(|| {
+                app.poll_workspace(&ctx);
+                app.workspace.explorer.as_ref().is_some_and(|explorer| {
+                    explorer.mutation.is_none() && explorer.directory.is_none()
+                })
+            })
+        };
+        assert!(
+            run(
+                &mut app,
+                ExplorerAction::CreateFile("../outside.txt".into())
+            )
+            .is_err()
+        );
+        assert!(!base.join("outside.txt").exists());
+        run(&mut app, ExplorerAction::CreateFile("existing.txt".into())).unwrap();
+        finish(&mut app);
+        assert!(matches!(app.notice, Some(Err(_))));
+        assert_eq!(
+            fs::read_to_string(root.join("existing.txt")).unwrap(),
+            "keep"
+        );
+
+        run(&mut app, ExplorerAction::PromptFolder(None)).unwrap();
+        let modal = |app: &mut Synth, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.confirm(ctx),
+            );
+        };
+        modal(&mut app, vec![]);
+        modal(&mut app, vec![egui::Event::Text("Src Files".into())]);
+        modal(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        finish(&mut app);
+        assert!(root.join("Src Files").is_dir());
+        run(
+            &mut app,
+            ExplorerAction::CreateFile("Src Files/новый текст.txt".into()),
+        )
+        .unwrap();
+        finish(&mut app);
+        let file = root.join("Src Files/новый текст.txt");
+        assert_eq!(
+            app.documents.current().path.as_deref(),
+            Some(file.as_path())
+        );
+        let original_id = app.documents.current().id;
+        let document = app.documents.current_mut();
+        document.text = "unsaved draft".into();
+        document.text_changed();
+
+        run(
+            &mut app,
+            ExplorerAction::Rename {
+                path: "Src Files".into(),
+                name: "existing.txt".into(),
+            },
+        )
+        .unwrap();
+        finish(&mut app);
+        assert!(matches!(app.notice, Some(Err(_))));
+        assert!(file.is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("existing.txt")).unwrap(),
+            "keep"
+        );
+        assert!(
+            run(
+                &mut app,
+                ExplorerAction::Rename {
+                    path: "Src Files".into(),
+                    name: "../escape".into()
+                }
+            )
+            .is_err()
+        );
+
+        run(
+            &mut app,
+            ExplorerAction::Rename {
+                path: "Src Files".into(),
+                name: "Renamed".into(),
+            },
+        )
+        .unwrap();
+        finish(&mut app);
+        let renamed = root.join("Renamed/новый текст.txt");
+        assert!(!file.exists());
+        assert!(renamed.is_file());
+        assert_eq!(app.documents.current().id, original_id);
+        assert_eq!(
+            app.documents.current().path.as_deref(),
+            Some(renamed.as_path())
+        );
+        assert!(app.documents.current().dirty());
+        assert_eq!(app.documents.current().text, "unsaved draft");
+        app.execute(&ctx, Command::Save).unwrap();
+        assert_eq!(fs::read_to_string(renamed).unwrap(), "unsaved draft");
+        let list = run(&mut app, ExplorerAction::List).unwrap();
+        assert!(list.contains("Renamed/"));
+        assert!(list.contains("  новый текст.txt"));
+    }
+
+    #[test]
+    fn explorer_context_menu_creates_folders_in_the_expected_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let subfolder = root.join("nested");
+        for (row, label, expected) in [
+            (None, "New folder…", None),
+            (Some("nested"), "New folder here…", Some(&subfolder)),
+            (Some("file.txt"), "New folder here…", Some(&subfolder)),
+        ] {
+            let ctx = egui::Context::default();
+            let documents = crate::document::Documents::default();
+            let mut explorer = Explorer {
+                root: Some(root.into()),
+                entries: vec![
+                    Entry {
+                        path: subfolder.clone(),
+                        depth: 0,
+                        directory: true,
+                        expanded: true,
+                    },
+                    Entry {
+                        path: subfolder.join("file.txt"),
+                        depth: 1,
+                        directory: false,
+                        expanded: false,
+                    },
+                ],
+                ..Default::default()
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 620.0));
+            let mut frame = |events| {
+                let mut action = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            action = explorer.show(ui, documents.current(), true, 22.0);
+                        });
+                    },
+                );
+                (output.shapes, action)
+            };
+            let locate = |shapes: &[egui::epaint::ClippedShape], label| {
+                shapes
+                    .iter()
+                    .find_map(|shape| position(&shape.shape, label))
+                    .unwrap_or_else(|| panic!("Could not find {label}"))
+            };
+            let pointer = |pos, pressed, button| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (shapes, _) = frame(vec![]);
+            let place = row.map_or(egui::pos2(45.0, 340.0), |label| locate(&shapes, label));
+            let secondary = egui::PointerButton::Secondary;
+            frame(vec![
+                egui::Event::PointerMoved(place),
+                pointer(place, true, secondary),
+            ]);
+            assert!(frame(vec![pointer(place, false, secondary)]).1.is_none());
+            let (shapes, _) = frame(vec![]);
+            let menu_item = locate(&shapes, label);
+            let primary = egui::PointerButton::Primary;
+            frame(vec![
+                egui::Event::PointerMoved(menu_item),
+                pointer(menu_item, true, primary),
+            ]);
+            let action = frame(vec![pointer(menu_item, false, primary)]).1;
+            assert!(
+                matches!(action, Some(Command::Explorer(ExplorerAction::PromptFolder(path))) if path.as_deref() == expected.map(|path| path.as_os_str()))
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_drag_respects_config_and_keeps_central_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        fs::write(
+            &config_path,
+            "[workspace]\nexplorer = true\nexplorer_width = 250\nexplorer_resizable = true",
+        )
+        .unwrap();
+        let (mut config, _) = Config::load(&config_path).unwrap();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 620.0));
+        let documents = crate::document::Documents::default();
+        let mut workspace = Workspace::default();
+        let mut frame = |config: &Config, events| {
+            let mut width = 0.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    workspace.show_default(ctx, documents.current(), config, true);
+                    width = ctx.available_rect().left();
+                },
+            );
+            width
+        };
+        let start = egui::pos2(250.0, 300.0);
+        let end = egui::pos2(410.0, 300.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&config, vec![]), start.x);
+        frame(
+            &config,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        frame(&config, vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(frame(&config, vec![button(end, false)]), end.x);
+        config.workspace.explorer_resizable = false;
+        assert_eq!(frame(&config, vec![]), start.x);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explorer_trash_moves_only_confirmed_test_file_into_isolated_trash() {
+        const SANDBOX: &str = "SYNTH_TEST_TRASH_SANDBOX";
+        let Some(sandbox) = std::env::var_os(SANDBOX) else {
+            let temp = tempfile::tempdir().unwrap();
+            let xdg = temp.path().join("xdg");
+            fs::create_dir(&xdg).unwrap();
+            let status = process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "workspace::tests::explorer_trash_moves_only_confirmed_test_file_into_isolated_trash"])
+                .env(SANDBOX, temp.path())
+                .env("XDG_DATA_HOME", &xdg)
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        };
+        let sandbox = fs::canonicalize(sandbox).unwrap();
+        let root = sandbox.join("project");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("trash fixture.txt");
+        fs::write(&path, "temporary fixture").unwrap();
+        let outside = sandbox.join("outside.txt");
+        fs::write(&outside, "preserve").unwrap();
+        let link = root.join("alias");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(trash_target(&outside, &root, false).is_err());
+        assert!(trash_target(&root, &root, true).is_err());
+        assert!(trash_target(&link, &root, false).is_err());
+        let documents = crate::document::Documents::default();
+        let ctx = egui::Context::default();
+        let mut explorer = Explorer {
+            root: Some(root.clone()),
+            entries: vec![Entry {
+                path: path.clone(),
+                depth: 0,
+                directory: false,
+                expanded: false,
+            }],
+            ..Default::default()
+        };
+        let doc = documents.current();
+        let trash = || ExplorerAction::ConfirmTrash(path.clone().into_os_string());
+        assert!(explorer.execute(&ctx, doc, trash()).is_err());
+        explorer
+            .execute(
+                &ctx,
+                doc,
+                ExplorerAction::RequestTrash(path.clone().into_os_string()),
+            )
+            .unwrap();
+        assert!(path.exists());
+        explorer.execute(&ctx, doc, trash()).unwrap();
+        let mut result = None;
+        until(|| {
+            result = poll(&mut explorer.trashing);
+            result.is_some()
+        });
+        explorer.apply_trash(result.unwrap()).unwrap();
+        assert!(explorer.entries.is_empty() && !path.exists());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "preserve");
+        let xdg = sandbox.join("xdg/Trash");
+        let trashed = fs::read_dir(xdg.join("files"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_to_string(trashed).unwrap(), "temporary fixture");
+        assert_eq!(fs::read_dir(xdg.join("info")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn quick_index_stays_within_chosen_root_and_ranks_file_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("target")).unwrap();
+        fs::write(src.join("main.rs"), "").unwrap();
+        fs::write(src.join("target/cache.rs"), "").unwrap();
+        fs::write(src.join(".hidden"), "").unwrap();
+        fs::write(root.join("README.md"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root, src.join("alias")).unwrap();
+        let cancel = Cancellation {
+            requested: AtomicBool::new(false),
+            child: Mutex::new(None),
+        };
+        let explicit = index_files(src.clone(), false, &cancel).unwrap();
+        assert_eq!(explicit.root, src);
+        assert_eq!(explicit.files.len(), 1);
+        assert_eq!(explicit.files[0].display, "main.rs");
+        let project = index_files(src, true, &cancel).unwrap();
+        assert_eq!(project.root, root);
+        assert_eq!(project.files.len(), 2);
+        assert!(
+            quick_score("lib/main.rs", 4, "main").unwrap()
+                < quick_score("main/lib.rs", 5, "main").unwrap()
+        );
+        assert!(quick_score("src/über.rs", 4, "ür").is_some());
+        assert!(quick_score("src/main.rs", 4, "missing").is_none());
+    }
+
+    #[test]
+    fn command_palette_dispatches_through_the_typed_command() {
+        let settings = tempfile::tempdir().unwrap();
+        let path = settings.path().join("config.toml");
+        fs::write(
+            &path,
+            "[editor]\nrecover_unsaved_documents = false\n[workspace]\ncommand_palette = true",
+        )
+        .unwrap();
+        let (config, _) = Config::load(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::default();
+        let documents = crate::document::Documents::default();
+        let document = documents.current();
+        assert!(workspace.open_quick(&ctx, &config, document, true).is_err());
+        assert!(workspace.open_quick(&ctx, &config, document, false).is_ok());
+        let mut frame = |events| {
+            let mut action = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    action = workspace.show_quick(ctx, &config);
+                },
+            );
+            action
+        };
+        frame(Vec::new());
+        frame(vec![egui::Event::Text("toggle terminal".into())]);
+        let action = frame(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(matches!(action, Some(Command::ToggleTerminal)));
+        assert!(!workspace.quick_is_open());
     }
 
     #[test]
@@ -1579,7 +3444,7 @@ mod tests {
             frame(app, vec![egui::Event::PointerMoved(pos), pointer(true)]);
             frame(app, vec![pointer(false)]).1
         };
-        let expanded = click(&mut app, "▸ src");
+        let expanded = click(&mut app, "src");
         assert!(
             matches!(expanded.as_slice(), [Command::Explorer(ExplorerAction::Expand(path))] if *path == nested)
         );
@@ -1905,7 +3770,7 @@ Esc = "synth terminal toggle-edit"
         assert!(app.terminal.is_none());
         app.execute(&ctx, Command::Panel(PanelView::Output))
             .unwrap();
-        assert!(!app.terminal_open);
+        assert!(app.terminal_open);
         assert!(app.workspace.visible(Feature::Output, &app.config));
         assert!(
             app.workspace

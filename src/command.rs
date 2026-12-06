@@ -66,6 +66,15 @@ pub enum ExplorerAction {
     Expand(OsString),
     Collapse(OsString),
     Open(OsString),
+    RequestTrash(OsString),
+    ConfirmTrash(OsString),
+    CopyPath(OsString),
+    PromptFile(Option<OsString>),
+    PromptFolder(Option<OsString>),
+    PromptRename(OsString),
+    CreateFile(OsString),
+    CreateFolder(OsString),
+    Rename { path: OsString, name: OsString },
     List,
 }
 
@@ -87,12 +96,15 @@ macro_rules! command_choices {
     };
 }
 
+command_choices!(EditorClipboard, "Expected copy, cut or paste",
+    "copy" => Copy, "cut" => Cut, "paste" => Paste,
+);
 command_choices!(ActivityView, "Expected explorer, outline, source-control or timeline",
     "explorer" => Explorer, "outline" => Outline,
     "source-control" => SourceControl, "timeline" => Timeline,
 );
-command_choices!(PanelView, "Expected problems, output or terminal",
-    "problems" => Problems, "output" => Output, "terminal" => Terminal,
+command_choices!(PanelView, "Expected problems, output, terminal or hide",
+    "problems" => Problems, "output" => Output, "terminal" => Terminal, "hide" => Hide,
 );
 command_choices!(GitQuery, "Expected status, timeline or branch",
     "status" => Status, "timeline" => Timeline, "branch" => Branch,
@@ -112,6 +124,9 @@ pub enum CompletionAction {
 pub enum Command {
     Open(OsString),
     OpenDialog,
+    OpenFolderDialog,
+    QuickOpen,
+    CommandPalette,
     New,
     Save,
     SaveAs(OsString),
@@ -121,6 +136,10 @@ pub enum Command {
     Properties,
     Tabs,
     NextTab,
+    CloseTab(u64),
+    CloseTabNumber(usize),
+    CopyTabPath(u64),
+    EditorClipboard(EditorClipboard),
     PreviousTab,
     Find(String),
     FindNext,
@@ -201,6 +220,10 @@ pub fn help() -> String {
             "TABS",
             &[
                 ("tab list", "List all open documents"),
+                (
+                    "tab close NUMBER",
+                    "Close a tab, confirming unsaved changes in the window",
+                ),
                 ("tab next", "Switch to the next tab"),
                 ("tab prev", "Switch to the previous tab"),
                 ("tab NUMBER", "Switch to a tab by its one-based number"),
@@ -247,9 +270,15 @@ pub fn help() -> String {
         (
             "WORKSPACE",
             &[
+                ("quick-open", "Find and open files in the current project"),
+                ("command-palette", "Find and run a built-in editor command"),
                 (
                     "explorer root PATH",
                     "Choose an Explorer root and read its first level",
+                ),
+                (
+                    "explorer choose-folder",
+                    "Choose a folder in the native file picker",
                 ),
                 (
                     "explorer file-folder",
@@ -268,12 +297,35 @@ pub fn help() -> String {
                     "Close a visible folder and its descendants",
                 ),
                 ("explorer open PATH", "Open a visible file in the editor"),
+                (
+                    "explorer trash PATH",
+                    "Ask to move a visible entry to the system Trash",
+                ),
+                (
+                    "explorer copy-path PATH",
+                    "Copy a visible entry’s absolute path",
+                ),
+                (
+                    "explorer new-file PATH",
+                    "Create and open a file inside the Explorer root",
+                ),
+                (
+                    "explorer new-folder PATH",
+                    "Create a folder inside the Explorer root",
+                ),
+                (
+                    "explorer rename PATH",
+                    "Ask for a new name for a visible entry",
+                ),
                 ("explorer list", "Print the visible Explorer tree"),
                 (
                     "activity VIEW",
                     "Select explorer, outline, source-control or timeline",
                 ),
-                ("panel VIEW", "Select problems, output or terminal"),
+                (
+                    "panel VIEW",
+                    "Show problems, output or terminal; hide collapses the bottom panel",
+                ),
                 (
                     "git refresh VIEW",
                     "Read status, timeline or branch in the background",
@@ -299,6 +351,10 @@ pub fn help() -> String {
         (
             "CONFIGURATION",
             &[
+                (
+                    "editor copy|cut|paste",
+                    "Use the clipboard in the focused editor pane",
+                ),
                 ("config path", "Print the configuration path"),
                 ("config edit", "Open config.toml in the editor"),
                 ("config check", "Validate the configuration"),
@@ -350,6 +406,8 @@ impl Command {
             (2.., "open", "--encoding") => Err("Expected open --encoding ENCODING PATH".into()),
             (2.., "open", _) => path_argument(directory, &args[1..]).map(Self::Open),
             (1, "open-dialog", _) => Ok(Self::OpenDialog),
+            (1, "quick-open", _) => Ok(Self::QuickOpen),
+            (1, "command-palette", _) => Ok(Self::CommandPalette),
             (1, "new", _) => Ok(Self::New),
             (1, "save", _) => Ok(Self::Save),
             (1, "reload", _) => Ok(Self::Reload),
@@ -368,6 +426,12 @@ impl Command {
             (1, "properties", _) => Ok(Self::Properties),
             (2, "tab", "list") => Ok(Self::Tabs),
             (2, "tab", "next") => Ok(Self::NextTab),
+            (3, "tab", "close") => word(2)
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(Self::CloseTabNumber)
+                .ok_or("Expected a positive tab number".into()),
             (2, "tab", "prev") => Ok(Self::PreviousTab),
             (2, "search", "toggle") => Ok(Self::ToggleSearch),
             (2, "search", "close") => Ok(Self::CloseSearch),
@@ -387,6 +451,7 @@ impl Command {
                 path_argument(directory, &args[2..]).map(Self::TerminalImage)
             }
             (2, "focus", "toggle") => Ok(Self::ToggleFocus),
+            (2, "editor", value) => EditorClipboard::parse(value).map(Self::EditorClipboard),
             (2, "config", "path") => Ok(Self::ConfigPath),
             (2, "config", "check") => Ok(Self::ConfigCheck),
             (2, "config", "defaults") => Ok(Self::ConfigDefaults),
@@ -396,10 +461,16 @@ impl Command {
             (1, "format", _) => Ok(Self::Format),
             (3.., "explorer", "root") => path_argument(directory, &args[2..])
                 .map(|path| Self::Explorer(ExplorerAction::Root(path))),
+            (2, "explorer", "choose-folder") => Ok(Self::OpenFolderDialog),
             (2, "explorer", "file-folder") => Ok(Self::Explorer(ExplorerAction::FileFolder)),
             (2, "explorer", "refresh") => Ok(Self::Explorer(ExplorerAction::Refresh)),
             (2, "explorer", "list") => Ok(Self::Explorer(ExplorerAction::List)),
-            (3.., "explorer", operation @ ("expand" | "collapse" | "open")) => {
+            (
+                3..,
+                "explorer",
+                operation @ ("expand" | "collapse" | "open" | "trash" | "copy-path" | "new-file"
+                | "new-folder" | "rename"),
+            ) => {
                 let path = args[2..].join(OsStr::new(" "));
                 if path.is_empty() {
                     return Err("Expected an Explorer path".into());
@@ -407,6 +478,11 @@ impl Command {
                 Ok(Self::Explorer(match operation {
                     "expand" => ExplorerAction::Expand(path),
                     "collapse" => ExplorerAction::Collapse(path),
+                    "trash" => ExplorerAction::RequestTrash(path),
+                    "copy-path" => ExplorerAction::CopyPath(path),
+                    "new-file" => ExplorerAction::CreateFile(path),
+                    "new-folder" => ExplorerAction::CreateFolder(path),
+                    "rename" => ExplorerAction::PromptRename(path),
                     _ => ExplorerAction::Open(path),
                 }))
             }
@@ -815,6 +891,8 @@ mod tests {
             "terminal image PATH",
             "config check",
             "config defaults",
+            "explorer rename PATH",
+            "explorer choose-folder",
             "complete",
             "-h, --help",
         ] {
@@ -828,7 +906,7 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("  "))
             .collect::<Vec<_>>();
-        assert_eq!(rows.len(), 70);
+        assert_eq!(rows.len(), 80);
         for row in rows {
             assert_eq!(&row[28..30], "  ");
         }

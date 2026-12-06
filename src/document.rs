@@ -938,12 +938,21 @@ impl Documents {
     }
 
     pub fn close(&mut self, discard: bool) -> Reply {
-        if self.current().dirty() && !discard {
+        self.close_id(self.current().id, discard)
+    }
+
+    pub fn close_id(&mut self, id: u64, discard: bool) -> Reply {
+        let index = self
+            .items
+            .iter()
+            .position(|doc| doc.id == id)
+            .ok_or("Document is no longer open")?;
+        if self.items[index].dirty() && !discard {
             return Err(
                 "Document has unsaved changes. Save it or use synth close --discard.".into(),
             );
         }
-        let document = self.items.remove(self.active);
+        let document = self.items.remove(index);
         let closed = document.name();
         if document.path.is_some() {
             self.closed
@@ -956,9 +965,40 @@ impl Documents {
         if self.items.is_empty() {
             self.create();
         } else {
-            self.active = self.active.min(self.items.len() - 1);
+            self.active =
+                (self.active - usize::from(index < self.active)).min(self.items.len() - 1);
         }
         Ok(format!("Closed {closed}"))
+    }
+
+    pub fn rebase_paths(&mut self, from: &Path, to: &Path) {
+        let rebase = |path: &mut Option<PathBuf>| match path {
+            Some(original) => {
+                if let Ok(relative) = original.strip_prefix(from) {
+                    *original = if relative.as_os_str().is_empty() {
+                        to.to_path_buf()
+                    } else {
+                        to.join(relative)
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        for document in &mut self.items {
+            if rebase(&mut document.path) {
+                document.dismissed_disk_change = None;
+            }
+        }
+        for (path, _) in &mut self.closed {
+            rebase(path);
+        }
+    }
+
+    pub fn can_reopen(&self) -> bool {
+        !self.closed.is_empty()
     }
 
     pub fn reopen(&mut self) -> Reply {
@@ -1033,6 +1073,24 @@ impl Documents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_id_removes_only_the_requested_tab_and_tracks_the_active_id() {
+        let mut documents = Documents::default();
+        let first = documents.current().id;
+        documents.create();
+        let second = documents.current().id;
+        documents.create();
+        let third = documents.current().id;
+        documents.close_id(first, false).unwrap();
+        assert_eq!(documents.current().id, third);
+        assert!(documents.close_id(first, false).is_err());
+        documents.close_id(third, false).unwrap();
+        assert_eq!(documents.current().id, second);
+        documents.close_id(second, false).unwrap();
+        assert_eq!(documents.items.len(), 1);
+        assert_ne!(documents.current().id, second);
+    }
 
     #[test]
     fn incremental_edits_match_a_full_index_with_unicode_and_crlf() {

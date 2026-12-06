@@ -548,7 +548,7 @@ impl Editor {
             .visuals()
             .weak_text_color()
             .gamma_multiply(show_numbers.min(1.0));
-        let foreground = ui.visuals().text_color();
+        let foreground = config.palette().on_surface;
         let wrap_lines = document.wrap_lines.unwrap_or(config.editor.wrap_lines);
         let document_id = document.id;
         let path = document.path.clone();
@@ -746,18 +746,62 @@ impl Editor {
                         line += usize::from(start);
                     }
                 }
-                let command = if config.workspace.completion {
-                    self.completion_popup(ui.ctx(), document, pane, &output)
-                } else {
-                    None
-                };
+                let mut action = None;
+                output.response.context_menu(|ui| {
+                    use crate::command::EditorClipboard;
+                    let selected = document.selected_range.is_some();
+                    for (label, action_enabled, command) in [
+                        (
+                            "Cut",
+                            selected,
+                            Command::EditorClipboard(EditorClipboard::Cut),
+                        ),
+                        (
+                            "Copy",
+                            selected,
+                            Command::EditorClipboard(EditorClipboard::Copy),
+                        ),
+                        (
+                            "Paste",
+                            true,
+                            Command::EditorClipboard(EditorClipboard::Paste),
+                        ),
+                        ("Duplicate line", true, Command::DuplicateLine),
+                        (
+                            "Find in file",
+                            config.interface.enable_search_and_replace,
+                            Command::ToggleSearch,
+                        ),
+                        ("Save", document.path.is_some(), Command::Save),
+                    ] {
+                        if ui
+                            .add_enabled(action_enabled, egui::Button::new(label))
+                            .clicked()
+                        {
+                            action = Some(command);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                let command = action.or_else(|| {
+                    config
+                        .workspace
+                        .completion
+                        .then(|| self.completion_popup(ui.ctx(), document, pane, &output))
+                        .flatten()
+                });
                 (output.response.has_focus(), command)
             })
             .inner
     }
 }
 
-pub fn tabs(ctx: &egui::Context, documents: &Documents, config: &Config) -> Option<usize> {
+pub fn tabs(
+    ctx: &egui::Context,
+    documents: &Documents,
+    config: &Config,
+    enabled: bool,
+) -> Option<Command> {
     let height = config.interface.tab_height
         * config.animations.tabs.progress(
             ctx,
@@ -789,7 +833,9 @@ pub fn tabs(ctx: &egui::Context, documents: &Documents, config: &Config) -> Opti
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(&mut bar, |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    action = tab_items(ui, documents, config, None, None);
+                    action = ui
+                        .add_enabled_ui(enabled, |ui| tab_items(ui, documents, config, None, None))
+                        .inner;
                 });
             action
         })
@@ -802,12 +848,18 @@ pub(crate) fn tab_items(
     config: &Config,
     color: Option<Color32>,
     accent: Option<Color32>,
-) -> Option<usize> {
+) -> Option<Command> {
     let palette = config.palette();
     let style = config.layout.as_ref().map(|layout| &layout.tabs);
     let accent = accent.unwrap_or(palette.primary);
     let vertical = !ui.layout().is_horizontal();
     let mut action = None;
+    let close = config.interface.show_tab_close_button;
+    let close_size = egui::vec2(20.0, 20.0);
+    let icon_size = config
+        .interface
+        .file_icon_size
+        .min(config.interface.tab_height - 8.0);
     for (index, document) in documents.items.iter().enumerate() {
         let active = index == documents.active;
         let foreground = color.unwrap_or_else(|| palette.tab_text(active));
@@ -823,9 +875,10 @@ pub(crate) fn tab_items(
         } else {
             (foreground, Color32::TRANSPARENT)
         };
+        let mut close_rect = None;
         let tab = egui::Frame::NONE
             .fill(fill)
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 let min_width = if vertical {
                     config.interface.tab_min_width.min(ui.available_width())
@@ -865,11 +918,12 @@ pub(crate) fn tab_items(
                             if !icon.is_empty() {
                                 ui.label(
                                     RichText::new(icon)
+                                        .size(icon_size)
                                         .color(color.unwrap_or(palette.on_surface_variant)),
                                 );
                             }
                         } else {
-                            crate::file_icons::show(ui, path, config.interface.tab_font_size * 1.5);
+                            crate::file_icons::show(ui, path, icon_size);
                         }
                     }
                     let label = egui::Label::new(
@@ -880,7 +934,22 @@ pub(crate) fn tab_items(
                         .size(config.interface.tab_font_size)
                         .color(foreground),
                     );
-                    ui.add(if vertical { label.truncate() } else { label });
+                    if vertical {
+                        let space = if close {
+                            close_size.x + ui.spacing().item_spacing.x
+                        } else {
+                            0.0
+                        };
+                        ui.add_sized(
+                            egui::vec2((ui.available_width() - space).max(0.0), 0.0),
+                            label.truncate(),
+                        );
+                    } else {
+                        ui.add(label);
+                    }
+                    if close {
+                        close_rect = Some(ui.allocate_space(close_size).1);
+                    }
                 });
             });
         if active {
@@ -896,17 +965,82 @@ pub(crate) fn tab_items(
                 ui.data_mut(|data| data.insert_temp(key, document.id));
             }
         }
-        if ui
-            .interact(
-                tab.response.rect,
-                ui.make_persistent_id(("synth_tab", document.id)),
-                egui::Sense::click(),
+        let mut hit_rect = tab.response.rect;
+        if let Some(rect) = close_rect {
+            hit_rect.max.x = rect.left();
+        }
+        let response = ui.interact(
+            hit_rect,
+            ui.make_persistent_id(("synth_tab", document.id)),
+            egui::Sense::click(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                active,
+                document.name(),
             )
+        });
+        if response.clicked() {
+            action = Some(Command::FocusTab(index + 1));
+        }
+        let menu = |ui: &mut egui::Ui, action: &mut Option<Command>| {
+            if ui.button("Close tab").clicked() {
+                *action = Some(Command::CloseTab(document.id));
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    documents.can_reopen(),
+                    egui::Button::new("Reopen closed tab"),
+                )
+                .clicked()
+            {
+                *action = Some(Command::Reopen);
+                ui.close_menu();
+            }
+            if document.path.is_some() && ui.button("Copy file path").clicked() {
+                *action = Some(Command::CopyTabPath(document.id));
+                ui.close_menu();
+            }
+        };
+        response.context_menu(|ui| menu(ui, &mut action));
+        response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(document.display_path())
-            .clicked()
-        {
-            action = Some(index);
+            .on_hover_text(document.display_path());
+        if let Some(rect) = close_rect {
+            let response = ui.interact(
+                rect,
+                ui.make_persistent_id(("close_synth_tab", document.id)),
+                egui::Sense::click(),
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Close tab")
+            });
+            let widget = ui.style().interact(&response);
+            if response.hovered() || response.has_focus() {
+                ui.painter()
+                    .rect_filled(rect.shrink(1.0), 3.0, widget.weak_bg_fill);
+            }
+            let ink = if response.hovered() || response.has_focus() {
+                widget.fg_stroke.color
+            } else {
+                foreground
+            };
+            let center = rect.center();
+            let delta = egui::vec2(3.2, 3.2);
+            let opposite = egui::vec2(3.2, -3.2);
+            let stroke = egui::Stroke::new(1.45_f32, ink);
+            ui.painter()
+                .line_segment([center - delta, center + delta], stroke);
+            ui.painter()
+                .line_segment([center - opposite, center + opposite], stroke);
+            if response.clicked() {
+                action = Some(Command::CloseTab(document.id));
+            }
+            response.context_menu(|ui| menu(ui, &mut action));
+            response.on_hover_text("Close tab");
         }
     }
     action
@@ -922,7 +1056,12 @@ fn truncate_tab_name(name: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn status(ctx: &egui::Context, document: &Document, config: &Config) {
+pub fn status(
+    ctx: &egui::Context,
+    document: &Document,
+    config: &Config,
+    extra: impl FnOnce(&mut Ui),
+) {
     let height = config.interface.status_bar_height
         * config.animations.status_bar.progress(
             ctx,
@@ -935,6 +1074,7 @@ pub fn status(ctx: &egui::Context, document: &Document, config: &Config) {
     }
     egui::TopBottomPanel::bottom("status")
         .frame(egui::Frame::NONE.fill(config.palette().surface_container_high))
+        .show_separator_line(false)
         .exact_height(height)
         .show(ctx, |ui| {
             let mut area = ui.max_rect().shrink2(egui::vec2(12.0, 0.0));
@@ -963,6 +1103,7 @@ pub fn status(ctx: &egui::Context, document: &Document, config: &Config) {
                     .size(config.interface.status_bar_font_size),
                 );
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    extra(ui);
                     ui.add(
                         egui::Label::new(
                             RichText::new(label).size(config.interface.status_bar_font_size),
@@ -976,7 +1117,7 @@ pub fn status(ctx: &egui::Context, document: &Document, config: &Config) {
 }
 
 struct SyntaxLayouts {
-    syntaxes: SyntaxSet,
+    syntaxes: &'static SyntaxSet,
     theme: SyntaxTheme,
     cached: HashMap<u64, HighlightedDocument>,
 }
@@ -1001,6 +1142,78 @@ struct HighlightCheckpoint {
 }
 
 const HIGHLIGHT_CHECKPOINT_LINES: usize = 64;
+
+fn syntaxes() -> &'static SyntaxSet {
+    static SYNTAXES: std::sync::OnceLock<SyntaxSet> = std::sync::OnceLock::new();
+    SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
+}
+
+fn find_syntax<'a>(
+    syntaxes: &'a SyntaxSet,
+    path: Option<&std::path::Path>,
+    text: &str,
+) -> Option<&'a syntect::parsing::SyntaxReference> {
+    path.and_then(|path| {
+        let name = path.file_name()?.to_str()?;
+        syntaxes
+            .find_syntax_by_extension(name)
+            .or_else(|| syntaxes.find_syntax_by_name(name))
+            .or_else(|| syntaxes.find_syntax_by_extension(path.extension()?.to_str()?))
+    })
+    .or_else(|| {
+        text.lines()
+            .next()
+            .and_then(|first| syntaxes.find_syntax_by_first_line(first))
+    })
+}
+
+pub(crate) fn minimap_colors(
+    path: Option<&std::path::Path>,
+    text: &str,
+    palette: Palette,
+    stopped: impl Fn() -> bool,
+) -> Vec<Vec<(usize, usize, Color32)>> {
+    let layouts = SyntaxLayouts::new(palette);
+    let Some(syntax) = find_syntax(layouts.syntaxes, path, text) else {
+        return Vec::new();
+    };
+    let mut highlighter = HighlightLines::new(syntax, &layouts.theme);
+    let mut lines = Vec::new();
+    for line in LinesWithEndings::from(text).take(16_384) {
+        if stopped() {
+            break;
+        }
+        if line.len() > 4096 {
+            return Vec::new();
+        }
+        let Ok(tokens) = highlighter.highlight_line(line, layouts.syntaxes) else {
+            return Vec::new();
+        };
+        let mut spans = Vec::new();
+        let mut column = 0;
+        for (style, part) in tokens {
+            let color =
+                Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b);
+            for ch in part.chars() {
+                if column >= 80 {
+                    break;
+                }
+                if !ch.is_whitespace() {
+                    let start = column;
+                    column += 1;
+                    match spans.last_mut() {
+                        Some((_, end, ink)) if *end == start && *ink == color => *end = column,
+                        _ => spans.push((start, column, color)),
+                    }
+                } else {
+                    column += if ch == '\t' { 4 } else { 1 };
+                }
+            }
+        }
+        lines.push(spans);
+    }
+    lines
+}
 
 impl SyntaxLayouts {
     fn new(palette: Palette) -> Self {
@@ -1027,7 +1240,7 @@ impl SyntaxLayouts {
             });
         }
         Self {
-            syntaxes: two_face::syntax::extra_newlines(),
+            syntaxes: syntaxes(),
             theme,
             cached: HashMap::new(),
         }
@@ -1041,22 +1254,7 @@ impl SyntaxLayouts {
         font: &FontId,
         foreground: Color32,
     ) -> LayoutJob {
-        let syntax = path
-            .and_then(|path| {
-                let name = path.file_name()?.to_str()?;
-                self.syntaxes
-                    .find_syntax_by_extension(name)
-                    .or_else(|| self.syntaxes.find_syntax_by_name(name))
-                    .or_else(|| {
-                        self.syntaxes
-                            .find_syntax_by_extension(path.extension()?.to_str()?)
-                    })
-            })
-            .or_else(|| {
-                text.lines()
-                    .next()
-                    .and_then(|first| self.syntaxes.find_syntax_by_first_line(first))
-            });
+        let syntax = find_syntax(self.syntaxes, path, text);
         let Some(syntax) = syntax else {
             self.cached.remove(&id);
             return LayoutJob::simple(text.to_owned(), font.clone(), foreground, f32::INFINITY);
@@ -1412,6 +1610,63 @@ mod tests {
     }
 
     #[test]
+    fn tab_close_button_is_optional_and_targets_the_clicked_document_id() {
+        fn close_icon(shape: &egui::Shape) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::LineSegment { points, .. }
+                    if ((points[1].x - points[0].x).abs() - 6.4).abs() < 0.1
+                        && ((points[1].y - points[0].y).abs() - 6.4).abs() < 0.1 =>
+                {
+                    Some(points[0].lerp(points[1], 0.5))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(close_icon),
+                _ => None,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        config.interface.show_tabs = true;
+        let mut documents = Documents::default();
+        let first = documents.current().id;
+        documents.create();
+        let frame = |config: &Config, events| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 420.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| action = tabs(ctx, &documents, config, true),
+            );
+            (
+                action,
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| close_icon(&shape.shape)),
+            )
+        };
+        assert!(frame(&config, Vec::new()).1.is_none());
+        config.interface.show_tab_close_button = true;
+        let pos = frame(&config, Vec::new()).1.expect("close icon painted");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&config, vec![egui::Event::PointerMoved(pos), button(true)]);
+        assert!(
+            matches!(frame(&config, vec![button(false)]).0, Some(Command::CloseTab(id)) if id == first)
+        );
+    }
+
+    #[test]
     fn line_number_divider_respects_interface_settings() {
         for (settings, expected) in [
             ("show_line_numbers = true", true),
@@ -1620,6 +1875,28 @@ mod tests {
         assert_eq!(bar.matches.len(), 2);
         assert_eq!(doc.cursor, 9);
         assert_eq!(doc.selection, None);
+    }
+
+    #[test]
+    fn minimap_uses_syntax_roles_and_ignores_whitespace() {
+        let palette = Config::default().palette();
+        let rows = minimap_colors(
+            Some(std::path::Path::new("sample.rs")),
+            "\tconst NAME: &str = \"a\";\n// note\n",
+            palette,
+            || false,
+        );
+        assert_eq!(rows[0][0], (4, 9, palette.primary));
+        assert!(
+            rows[0]
+                .iter()
+                .any(|&(_, _, color)| color == palette.secondary)
+        );
+        assert!(
+            rows[1]
+                .iter()
+                .all(|&(_, _, color)| color == palette.outline)
+        );
     }
 
     #[test]

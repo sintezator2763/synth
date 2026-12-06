@@ -41,6 +41,8 @@ pub struct Config {
     pub workspace: workspace::Settings,
     pub animations: Animations,
     pub cursor_trail: cursor_trail::Settings,
+    #[serde(rename = "matugen")]
+    _retired_matugen: Option<serde::de::IgnoredAny>,
     keybinds: Option<BTreeMap<String, Keybind>>,
     keybindings: Option<BTreeMap<String, Keybind>>,
 }
@@ -268,18 +270,58 @@ impl Palette {
         visuals.selection.bg_fill = self.primary_container;
         visuals.extreme_bg_color = self.surface;
         visuals.faint_bg_color = self.surface_container_highest;
-        if let Some(error) = self.error {
-            visuals.error_fg_color = error;
+        let blend = |amount| {
+            self.surface_container
+                .lerp_to_gamma(self.on_surface, amount)
+        };
+        let edge = blend(0.20);
+        for (widget, fill) in [
+            (&mut visuals.widgets.noninteractive, self.surface_container),
+            (&mut visuals.widgets.inactive, blend(0.08)),
+            (&mut visuals.widgets.hovered, blend(0.15)),
+            (&mut visuals.widgets.active, blend(0.23)),
+            (&mut visuals.widgets.open, blend(0.13)),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.bg_stroke.color = edge;
+            widget.fg_stroke.color = legible(self.on_surface, fill);
         }
+        visuals.override_text_color = None;
+        visuals.selection.stroke.color = legible(self.on_surface, self.primary_container);
+        let error = self.error.unwrap_or(match theme {
+            Theme::Dark => Color32::from_rgb(240, 145, 137),
+            Theme::Light => Color32::from_rgb(158, 32, 34),
+        });
+        visuals.error_fg_color = error;
         visuals
     }
 
     pub fn tab_text(self, active: bool) -> Color32 {
         if active {
-            self.on_secondary_container
+            legible(self.on_secondary_container, self.secondary_container)
         } else {
-            self.on_surface_variant
+            legible(self.on_surface_variant, self.surface_container)
         }
+    }
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    fn luminance(c: Color32) -> f32 {
+        let c = egui::Rgba::from(c);
+        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub(crate) fn legible(ink: Color32, fill: Color32) -> Color32 {
+    if contrast_ratio(ink, fill) >= 4.5 {
+        ink
+    } else if contrast_ratio(Color32::BLACK, fill) >= 4.5 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
     }
 }
 
@@ -333,6 +375,7 @@ impl Colors {
 pub enum Side {
     Left,
     Right,
+    Bottom,
 }
 
 #[cfg_attr(test, derive(serde::Serialize))]
@@ -350,6 +393,7 @@ pub enum CommandTarget {
 pub struct Terminal {
     pub side: Side,
     pub width_fraction: f32,
+    pub resizable: bool,
     pub command_target: CommandTarget,
     animation_ms: Option<u16>,
     pub font_size: f32,
@@ -363,6 +407,7 @@ impl Default for Terminal {
         Self {
             side: Side::Right,
             width_fraction: 0.44,
+            resizable: false,
             command_target: CommandTarget::default(),
             animation_ms: None,
             font_size: 14.0,
@@ -431,6 +476,8 @@ pub struct Interface {
     pub status_bar_height: f32,
     pub status_bar_font_size: f32,
     pub show_file_icons: bool,
+    pub file_icon_size: f32,
+    pub show_tab_close_button: bool,
     pub show_external_file_changes: bool,
     pub enable_search_and_replace: bool,
     pub tab_height: f32,
@@ -453,6 +500,8 @@ impl Default for Interface {
             status_bar_height: 26.0,
             status_bar_font_size: 12.0,
             show_file_icons: true,
+            file_icon_size: 22.0,
+            show_tab_close_button: false,
             show_external_file_changes: true,
             enable_search_and_replace: false,
             tab_height: 36.0,
@@ -611,6 +660,21 @@ fn user_home() -> io::Result<PathBuf> {
 impl Config {
     pub fn palette(&self) -> Palette {
         self.colors.palette(self.editor.theme)
+    }
+
+    pub fn terminal_dock(&self) -> crate::layout::TerminalDock {
+        use crate::layout::{Dock, TerminalDock};
+        self.layout
+            .as_ref()
+            .and_then(|layout| layout.terminal)
+            .unwrap_or(TerminalDock {
+                dock: match self.terminal.side {
+                    Side::Left => Dock::Left,
+                    Side::Right => Dock::Right,
+                    Side::Bottom => Dock::Bottom,
+                },
+                fraction: self.terminal.width_fraction,
+            })
     }
 
     pub fn path(_installation: &Path) -> io::Result<PathBuf> {
@@ -860,6 +924,9 @@ impl Config {
         if !(8..=128).contains(&config.interface.tab_max_chars) {
             return Err("interface.tab_max_chars must be between 8 and 128".into());
         }
+        if !(14.0..=36.0).contains(&config.interface.file_icon_size) {
+            return Err("interface.file_icon_size must be between 14 and 36".into());
+        }
         if !(9.0..=20.0).contains(&config.interface.tab_font_size) {
             return Err("interface.tab_font_size must be between 9 and 20".into());
         }
@@ -882,6 +949,12 @@ impl Config {
         }
         if config.keybinds.is_none() && config.keybindings.is_none() {
             config.terminal.shortcut()?;
+        }
+        if !(140.0..=640.0).contains(&config.workspace.explorer_width) {
+            return Err("workspace.explorer_width must be between 140 and 640".into());
+        }
+        if !(72.0..=640.0).contains(&config.workspace.bottom_panel_height) {
+            return Err("workspace.bottom_panel_height must be between 72 and 640".into());
         }
         config.cursor_trail.validate()?;
         Ok(config)
@@ -976,6 +1049,65 @@ mod tests {
     }
 
     #[test]
+    fn retired_matugen_table_does_not_override_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[matugen]\nenabled = true").unwrap();
+        fs::write(
+            path.with_file_name("theme.toml"),
+            "mode = 'light'\n[palette]\nprimary = '#995511'",
+        )
+        .unwrap();
+        fs::write(
+            path.with_file_name("matugen.toml"),
+            "[light]\nprimary = '#112233'",
+        )
+        .unwrap();
+
+        let (config, _) = Config::load(&path).unwrap();
+        assert!(config.editor.theme == Theme::Light);
+        assert_eq!(
+            config.palette().primary,
+            Color32::from_rgb(0x99, 0x55, 0x11)
+        );
+    }
+
+    #[test]
+    fn buttons_remain_legible_in_dark_and_light_themes() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let palette = Palette::defaults(theme);
+            let visuals = palette.visuals(theme);
+            for widget in [
+                visuals.widgets.inactive,
+                visuals.widgets.hovered,
+                visuals.widgets.active,
+                visuals.widgets.open,
+            ] {
+                assert!(contrast_ratio(widget.fg_stroke.color, widget.weak_bg_fill) >= 4.5);
+            }
+            assert!(
+                contrast_ratio(visuals.selection.stroke.color, palette.primary_container) >= 4.5
+            );
+            assert!(contrast_ratio(palette.tab_text(true), palette.secondary_container) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn terminal_dock_is_independent_of_panel_tabs() {
+        let config =
+            Config::parse("[terminal]\nside = 'right'\n[workspace]\npanel_tabs = true").unwrap();
+        assert!(matches!(
+            config.terminal_dock().dock,
+            crate::layout::Dock::Right
+        ));
+        let config = Config::parse("[terminal]\nside = 'bottom'\n").unwrap();
+        assert!(matches!(
+            config.terminal_dock().dock,
+            crate::layout::Dock::Bottom
+        ));
+    }
+
+    #[test]
     fn legacy_interface_visibility_keys_are_still_accepted() {
         let config = Config::parse(
             "[interface]\nenable_tabs = true\nenable_line_numbers = true\nenable_syntax_highlighting = true\nenable_status_bar = true",
@@ -1060,7 +1192,7 @@ mod tests {
             fs::read_to_string(&theme).unwrap(),
             include_str!("../theme.toml")
         );
-        assert_eq!(Config::load(&path).unwrap().1.len(), 19);
+        assert_eq!(Config::load(&path).unwrap().1.len(), 21);
 
         let custom_theme = "mode = 'light'";
         fs::write(&theme, custom_theme).unwrap();
