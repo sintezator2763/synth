@@ -38,7 +38,7 @@ fn socket_name(installation: &Path, window: Option<NonZeroU32>) -> io::Result<Na
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Zoom {
     In,
     Out,
@@ -58,7 +58,7 @@ impl Zoom {
 
 use crate::document::{Encoding, LineEnding};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExplorerAction {
     Root(OsString),
     FileFolder,
@@ -99,6 +99,11 @@ macro_rules! command_choices {
 command_choices!(EditorClipboard, "Expected copy, cut or paste",
     "copy" => Copy, "cut" => Cut, "paste" => Paste,
 );
+command_choices!(ViewOption, "Expected focus, tabs, minimap, numbers, highlight, status, animations, larger or smaller",
+    "focus" => Focus, "tabs" => Tabs, "minimap" => Minimap, "numbers" => Numbers,
+    "highlight" => Highlight, "status" => Status, "animations" => Animations,
+    "larger" => Larger, "smaller" => Smaller,
+);
 command_choices!(ActivityView, "Expected explorer, outline, source-control or timeline",
     "explorer" => Explorer, "outline" => Outline,
     "source-control" => SourceControl, "timeline" => Timeline,
@@ -120,19 +125,28 @@ pub enum CompletionAction {
     Cancel,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Command {
+    View(ViewOption),
+    #[serde(skip)]
+    ArrangeButtons(crate::config::ButtonGroup, Vec<String>),
     Open(OsString),
     OpenDialog,
     OpenFolderDialog,
     QuickOpen,
-    CommandPalette,
+    #[serde(rename = "CommandPalette")]
+    OpenPalette,
     New,
     Save,
     SaveAs(OsString),
     Reload,
-    Goto { line: usize, column: usize },
-    Close { discard: bool },
+    Goto {
+        line: usize,
+        column: usize,
+    },
+    Close {
+        discard: bool,
+    },
     Properties,
     Tabs,
     NextTab,
@@ -146,6 +160,7 @@ pub enum Command {
     ToggleSearch,
     CloseSearch,
     SearchNext,
+    SearchPrevious,
     CancelDialog,
     ToggleWrap,
     ToggleTerminal,
@@ -219,6 +234,10 @@ pub fn help() -> String {
         (
             "TABS",
             &[
+                (
+                    "view OPTION",
+                    "Toggle focus, tabs, minimap, numbers, highlight, status, animations or set larger/smaller text",
+                ),
                 ("tab list", "List all open documents"),
                 (
                     "tab close NUMBER",
@@ -242,6 +261,10 @@ pub fn help() -> String {
                 ("find -- next", "Find the literal word \"next\""),
                 ("search toggle", "Show or hide the search and replace bar"),
                 ("search close", "Close the search and replace bar"),
+                (
+                    "search previous",
+                    "Go to the previous match in the search bar",
+                ),
                 ("search next", "Go to the next match in the search bar"),
             ],
         ),
@@ -396,6 +419,19 @@ pub fn help() -> String {
 }
 
 impl Command {
+    pub fn parse_button(text: &str, directory: &Path) -> Result<Self, String> {
+        let words = shell_words::split(text).map_err(|error| error.to_string())?;
+        if !words.first().is_some_and(|word| word == "synth") || text.contains('\0') {
+            return Err("expected a built-in command beginning with synth".into());
+        }
+        let args = words
+            .into_iter()
+            .skip(1)
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        Self::parse(&args, directory)
+    }
+
     pub fn parse(args: &[OsString], directory: &Path) -> Result<Self, String> {
         let word = |index: usize| args.get(index).and_then(|arg| arg.to_str()).unwrap_or("");
         match (args.len(), word(0), word(1)) {
@@ -406,8 +442,9 @@ impl Command {
             (2.., "open", "--encoding") => Err("Expected open --encoding ENCODING PATH".into()),
             (2.., "open", _) => path_argument(directory, &args[1..]).map(Self::Open),
             (1, "open-dialog", _) => Ok(Self::OpenDialog),
+            (2, "view", option) => ViewOption::parse(option).map(Self::View),
             (1, "quick-open", _) => Ok(Self::QuickOpen),
-            (1, "command-palette", _) => Ok(Self::CommandPalette),
+            (1, "command-palette", _) => Ok(Self::OpenPalette),
             (1, "new", _) => Ok(Self::New),
             (1, "save", _) => Ok(Self::Save),
             (1, "reload", _) => Ok(Self::Reload),
@@ -435,6 +472,7 @@ impl Command {
             (2, "tab", "prev") => Ok(Self::PreviousTab),
             (2, "search", "toggle") => Ok(Self::ToggleSearch),
             (2, "search", "close") => Ok(Self::CloseSearch),
+            (2, "search", "previous") => Ok(Self::SearchPrevious),
             (2, "search", "next") => Ok(Self::SearchNext),
             (2, "dialog", "cancel") => Ok(Self::CancelDialog),
             (2, "wrap", "toggle") => Ok(Self::ToggleWrap),
@@ -888,6 +926,7 @@ mod tests {
             "close --discard",
             "tab next",
             "find -- next",
+            "search previous",
             "terminal image PATH",
             "config check",
             "config defaults",
@@ -906,7 +945,7 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("  "))
             .collect::<Vec<_>>();
-        assert_eq!(rows.len(), 80);
+        assert_eq!(rows.len(), 82);
         for row in rows {
             assert_eq!(&row[28..30], "  ");
         }

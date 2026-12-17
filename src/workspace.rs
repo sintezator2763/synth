@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::{
     command::{ActivityView, Command, ExplorerAction, GitQuery, PanelView, Reply},
-    config::{Config, Palette},
+    config::{Button, ButtonGroup, Config, Palette},
     document::Document,
     file_icons,
     layout::Dock,
@@ -141,13 +141,13 @@ impl Feature {
     }
 }
 
-struct Cancellation {
+pub(crate) struct Cancellation {
     requested: AtomicBool,
     child: Mutex<Option<Child>>,
 }
 
 impl Cancellation {
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.requested.load(Ordering::Relaxed)
     }
 
@@ -161,13 +161,13 @@ impl Cancellation {
     }
 }
 
-struct Job<T> {
+pub(crate) struct Job<T> {
     result: mpsc::Receiver<Result<T, String>>,
     cancellation: Arc<Cancellation>,
 }
 
 impl<T: Send + 'static> Job<T> {
-    fn start(
+    pub(crate) fn start(
         ctx: &egui::Context,
         work: impl FnOnce(&Cancellation) -> Result<T, String> + Send + 'static,
     ) -> Result<Self, String> {
@@ -202,7 +202,7 @@ impl<T> Drop for Job<T> {
     }
 }
 
-fn poll<T>(job: &mut Option<Job<T>>) -> Option<Result<T, String>> {
+pub(crate) fn poll<T>(job: &mut Option<Job<T>>) -> Option<Result<T, String>> {
     let result = match job.as_ref()?.result.try_recv() {
         Ok(result) => result,
         Err(mpsc::TryRecvError::Disconnected) => Err("Background task ended early".into()),
@@ -873,13 +873,33 @@ impl Explorer {
                 });
             });
         });
-        if self.root.is_none() && ui.button("Open folder…").clicked() {
-            action = Some(Command::OpenFolderDialog);
+        ui.add_space(6.0);
+        if self.root.is_none() {
+            ui.label(egui::RichText::new("Open a folder to browse its files.").weak());
+            ui.add_space(5.0);
+            let button = egui::Button::new("Open folder…")
+                .fill(ui.visuals().selection.bg_fill)
+                .corner_radius(5.0);
+            if ui.add_sized([ui.available_width(), 30.0], button).clicked() {
+                action = Some(Command::OpenFolderDialog);
+            }
+            if current.path.is_some()
+                && ui
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::new("Show active file’s folder").frame(false),
+                    )
+                    .clicked()
+            {
+                action = Some(Command::Explorer(ExplorerAction::FileFolder));
+            }
+            ui.add_space(3.0);
         }
         let edit = ui.add(
             egui::TextEdit::singleline(&mut self.input)
                 .desired_width(ui.available_width())
-                .hint_text("Folder path · Enter to open"),
+                .margin(egui::Margin::symmetric(8, 6))
+                .hint_text("Enter folder path…"),
         );
         let submit = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         if submit {
@@ -1250,10 +1270,10 @@ fn git(query: GitQuery, target: &Path, cancel: &Cancellation) -> Result<String, 
     const LIMIT: u64 = 128 * 1024;
     let mut bytes = Vec::new();
     let read = stream.take(LIMIT + 1).read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() as u64 > LIMIT {
-        if let Some(child) = cancel.child.lock().unwrap().as_mut() {
-            let _ = child.kill();
-        }
+    if (read.is_err() || bytes.len() as u64 > LIMIT)
+        && let Some(child) = cancel.child.lock().unwrap().as_mut()
+    {
+        let _ = child.kill();
     }
     let status = loop {
         {
@@ -1470,19 +1490,23 @@ fn diagnose(text: &str, is_toml: bool) -> Option<Diagnostic> {
     }
 }
 
+type Outline = Vec<(usize, usize, String)>;
+
 #[derive(Default)]
 pub struct Workspace {
     explorer: Option<Box<Explorer>>,
-    outline: Option<Box<Analysis<Vec<(usize, usize, String)>>>>,
+    outline: Option<Box<Analysis<Outline>>>,
     problems: Option<Box<Analysis<Option<Diagnostic>>>>,
     source_control: Option<Box<GitView>>,
     timeline: Option<Box<GitView>>,
     git_branch: Option<Box<GitView>>,
-    output: Option<Box<VecDeque<(String, bool)>>>,
+    output: Option<VecDeque<(String, bool)>>,
     side: Option<Feature>,
     bottom: Option<Feature>,
     terminal_open: bool,
-    bottom_hidden: bool,
+    pub(crate) bottom_hidden: bool,
+    side_hidden: bool,
+    goto_input: String,
     minimap: Option<Box<Minimap>>,
     quick: Option<Box<Quick>>,
     last_trash_result: Option<Reply>,
@@ -1600,13 +1624,9 @@ impl Workspace {
 
     pub fn activity(&mut self, config: &Config, view: ActivityView) -> Reply {
         Self::require_placed(config, Feature::Activity)?;
-        let feature = match view {
-            ActivityView::Explorer => Feature::Explorer,
-            ActivityView::Outline => Feature::Outline,
-            ActivityView::SourceControl => Feature::SourceControl,
-            ActivityView::Timeline => Feature::Timeline,
-        };
+        let feature = activity_feature(view);
         Self::require_placed(config, feature)?;
+        self.side_hidden = false;
         self.side = Some(feature);
         Ok(String::new())
     }
@@ -1820,11 +1840,21 @@ impl Workspace {
     }
 
     pub fn visible(&self, feature: Feature, config: &Config) -> bool {
+        if feature == Feature::Activity && config.layout.is_none() {
+            return config
+                .interface
+                .show_sidebar
+                .unwrap_or(config.workspace.activity)
+                && !(config.buttons.sidebar.is_empty() && config.buttons.footer.is_empty());
+        }
         if feature == Feature::Completion || !config.workspace.enabled(feature) {
             return false;
         }
         let placed = |feature| Self::placed(config, feature);
         if SIDE.contains(&feature) && config.workspace.activity && placed(Feature::Activity) {
+            if self.side_hidden {
+                return false;
+            }
             return self.side.filter(|&feature| placed(feature)).or_else(|| {
                 SIDE.iter()
                     .copied()
@@ -1865,12 +1895,22 @@ impl Workspace {
     pub fn show_default(
         &mut self,
         ctx: &egui::Context,
-        document: &Document,
+        documents: &crate::document::Documents,
         config: &Config,
         enabled: bool,
     ) -> Vec<Command> {
+        let document = documents.current();
         let mut events = Vec::new();
         for &(dock, size, features) in DEFAULT_DOCKS {
+            if features[0] == Feature::Split {
+                events.extend(crate::editor::tabs(ctx, documents, config, enabled));
+                if self.visible(Feature::Activity, config)
+                    && config.interface.show_tabs
+                    && document.path.is_none()
+                {
+                    continue;
+                }
+            }
             if config.interface.show_status_bar && features == STATUS {
                 continue;
             }
@@ -1885,7 +1925,13 @@ impl Workspace {
             }
             let bottom = BOTTOM.contains(&features[0]);
             let explorer = features[0] == Feature::Explorer;
-            let size = if bottom {
+            let size = if features[0] == Feature::Activity {
+                if config.buttons.show_labels {
+                    config.buttons.size + 142.0
+                } else {
+                    config.buttons.size + 10.0
+                }
+            } else if bottom {
                 config.workspace.bottom_panel_height
             } else if explorer {
                 config.workspace.explorer_width
@@ -1898,15 +1944,19 @@ impl Workspace {
             if size < 12.0 {
                 continue;
             }
+            let rail = features[0] == Feature::Activity;
             let frame = egui::Frame::NONE
-                .fill(config.palette().surface_container)
-                .inner_margin(5);
+                .fill(if rail {
+                    config.palette().surface_container_lowest
+                } else {
+                    config.palette().surface_container
+                })
+                .inner_margin(if explorer { 10 } else { 5 });
             dock.show_sized(
                 ctx,
                 egui::Id::new(("workspace", features[0], configured_size.to_bits())),
                 size,
                 frame,
-                false,
                 if explorer && config.workspace.explorer_resizable && max > 140.0 {
                     Some(140.0..=max.min(640.0))
                 } else {
@@ -1951,7 +2001,6 @@ impl Workspace {
                     egui::Id::new(("workspace bottom", size.to_bits())),
                     size.min(max),
                     frame,
-                    false,
                     (selected.is_some() && config.workspace.bottom_panel_resizable && max > 72.0)
                         .then(|| 72.0..=max.min(640.0)),
                     |ui| {
@@ -1986,14 +2035,14 @@ impl Workspace {
             return None;
         }
         let mut action = None;
-        Dock::Right.show(
+        Dock::Right.show_sized(
             ctx,
             egui::Id::new("editor minimap"),
             88.0,
             egui::Frame::NONE
                 .fill(config.palette().surface)
                 .inner_margin(4),
-            false,
+            None,
             |ui| {
                 action = ui
                     .add_enabled_ui(enabled, |ui| {
@@ -2012,45 +2061,8 @@ impl Workspace {
         document: &Document,
         config: &Config,
     ) -> Option<Command> {
-        let placed = |feature| Self::placed(config, feature);
         match feature {
-            Feature::Activity => {
-                for (side, view, icon) in [
-                    (Feature::Explorer, ActivityView::Explorer, UiIcon::Folder),
-                    (Feature::Outline, ActivityView::Outline, UiIcon::Outline),
-                    (
-                        Feature::SourceControl,
-                        ActivityView::SourceControl,
-                        UiIcon::Branch,
-                    ),
-                    (Feature::Timeline, ActivityView::Timeline, UiIcon::Clock),
-                ] {
-                    if config.workspace.enabled(side)
-                        && placed(side)
-                        && icon_button(ui, icon, side.label(), self.visible(side, config)).clicked()
-                    {
-                        return Some(Command::Activity(view));
-                    }
-                }
-                if config.interface.enable_search_and_replace
-                    && icon_button(ui, UiIcon::Search, "Search", false).clicked()
-                {
-                    return Some(Command::ToggleSearch);
-                }
-                if config.workspace.quick_open
-                    && icon_button(ui, UiIcon::QuickFile, "Quick open files", false).clicked()
-                {
-                    return Some(Command::QuickOpen);
-                }
-                if config.workspace.command_palette
-                    && icon_button(ui, UiIcon::TerminalPrompt, "Command palette", false).clicked()
-                {
-                    return Some(Command::CommandPalette);
-                }
-                if icon_button(ui, UiIcon::Settings, "Settings", false).clicked() {
-                    return Some(Command::ConfigEdit);
-                }
-            }
+            Feature::Activity => return self.button_rail(ui, document, config),
             Feature::Explorer => {
                 return self.explorer.get_or_insert_with(Default::default).show(
                     ui,
@@ -2086,8 +2098,25 @@ impl Workspace {
                             .join("  ›  ")
                     },
                 );
-                ui.add(egui::Label::new(text).truncate())
-                    .on_hover_text(document.display_path());
+                let width = ui.available_width();
+                let limit = (width / 7.5).max(10.0) as usize;
+                let label = if text.chars().count() > limit {
+                    let start = text
+                        .char_indices()
+                        .rev()
+                        .nth(limit.saturating_sub(4))
+                        .map_or(0, |(i, _)| i);
+                    format!("… {}", &text[start..])
+                } else {
+                    text
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(label).color(config.palette().on_surface_variant),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(document.display_path());
             }
             Feature::Outline => {
                 ui.strong("Outline");
@@ -2163,9 +2192,7 @@ impl Workspace {
                         None if supported => {
                             ui.label("Checking syntax…");
                         }
-                        None => {
-                            ui.label("Syntax: JSON/TOML");
-                        }
+                        None => {}
                     }
                     return None;
                 }
@@ -2207,35 +2234,46 @@ impl Workspace {
             }
             Feature::PanelTabs => {
                 let mut action = None;
-                ui.horizontal(|ui| {
-                    for (panel, view) in [
-                        (Feature::Problems, PanelView::Problems),
-                        (Feature::Output, PanelView::Output),
-                    ] {
-                        if config.workspace.enabled(panel)
-                            && placed(panel)
-                            && ui
-                                .selectable_label(self.visible(panel, config), panel.label())
-                                .clicked()
-                        {
-                            action = Some(Command::Panel(if self.visible(panel, config) {
-                                PanelView::Hide
-                            } else {
-                                view
-                            }));
-                        }
-                    }
-                    if ui
-                        .selectable_label(self.terminal_open, "Terminal")
-                        .clicked()
-                    {
-                        action = Some(if self.terminal_open {
-                            Command::HideTerminal
-                        } else {
-                            Command::Panel(PanelView::Terminal)
+                egui::ScrollArea::horizontal()
+                    .id_salt("panel buttons")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (index, id) in config.buttons.panel.iter().enumerate() {
+                                let Some(button) = visible_button(config, id) else {
+                                    continue;
+                                };
+                                let Some(command) = &button.command else {
+                                    continue;
+                                };
+                                let selected = self.is_active(command, document, config);
+                                let label = egui::RichText::new(&button.label)
+                                    .color(button.color.unwrap_or(config.palette().on_surface));
+                                let response = ui.selectable_label(selected, label);
+                                if response.clicked() {
+                                    action = Some(
+                                        if selected
+                                            && matches!(
+                                                command,
+                                                Command::Panel(
+                                                    PanelView::Problems | PanelView::Output
+                                                )
+                                            )
+                                        {
+                                            Command::Panel(PanelView::Hide)
+                                        } else {
+                                            command.clone()
+                                        },
+                                    );
+                                }
+                                if let Some(command) =
+                                    button_menu(&response, config, ButtonGroup::Panel, index)
+                                {
+                                    action = Some(command);
+                                }
+                            }
                         });
-                    }
-                });
+                    });
                 return action;
             }
             Feature::Output => {
@@ -2289,7 +2327,7 @@ impl Workspace {
             Feature::Minimap => {
                 let palette = config.palette();
                 let colors = if config.workspace.minimap_syntax_colors
-                    && config.interface.syntax_highlighting
+                    && config.interface.highlight_syntax(document.text.len())
                 {
                     let state = self.minimap.get_or_insert_with(Default::default);
                     state.colors(ui.ctx(), document, palette)
@@ -2305,8 +2343,20 @@ impl Workspace {
     }
 }
 
-#[derive(Clone, Copy)]
-enum UiIcon {
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UiIcon {
+    Focus,
+    Save,
+    Keyboard,
+    Menu,
+    Minus,
+    Split,
+    Left,
+    Wrap,
+    Copy,
+    Close,
+    Alert,
     Add,
     More,
     Folder,
@@ -2319,6 +2369,7 @@ enum UiIcon {
     Search,
     Settings,
     QuickFile,
+    FileSearch,
     TerminalPrompt,
 }
 
@@ -2342,31 +2393,12 @@ fn icon_menu_button(ui: &mut Ui, icon: UiIcon, label: &str, menu: impl FnOnce(&m
     response.on_hover_text(label);
 }
 
-fn icon_button(ui: &mut Ui, icon: UiIcon, label: &str, selected: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(27.0, 26.0), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
-    });
-    let widget = ui.style().interact(&response);
-    let visual = ui.visuals();
-    if selected || response.hovered() || response.has_focus() {
-        let fill = if selected {
-            visual.selection.bg_fill
-        } else {
-            widget.weak_bg_fill
-        };
-        ui.painter().rect_filled(rect, 4.0, fill);
-    }
-    let ink = if selected {
-        visual.selection.stroke.color
-    } else {
-        widget.fg_stroke.color
-    };
-    draw_icon(ui.painter(), rect.shrink(3.0), icon, ink);
-    response.on_hover_text(label)
-}
-
-fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: UiIcon, color: egui::Color32) {
+pub(crate) fn draw_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: UiIcon,
+    color: egui::Color32,
+) {
     let point = |x, y| {
         egui::pos2(
             rect.left() + rect.width() * x,
@@ -2384,6 +2416,78 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: UiIcon, color: egu
         painter.circle_stroke(point(x, y), rect.width() * radius, stroke);
     };
     match icon {
+        UiIcon::Keyboard => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(point(0.04, 0.17), point(0.96, 0.83)),
+                2.5,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for y in [0.36, 0.51] {
+                for x in [0.22, 0.36, 0.50, 0.64, 0.78] {
+                    painter.circle_filled(point(x, y), rect.width() * 0.039, color);
+                }
+            }
+            path(&[(0.31, 0.67), (0.69, 0.67)]);
+        }
+        UiIcon::Menu => {
+            for y in [0.23, 0.5, 0.77] {
+                path(&[(0.14, y), (0.86, y)]);
+            }
+        }
+        UiIcon::Minus => path(&[(0.2, 0.5), (0.8, 0.5)]),
+        UiIcon::Split => {
+            painter.rect_stroke(rect.shrink(2.0), 2.0, stroke, egui::StrokeKind::Inside);
+            path(&[(0.5, 0.15), (0.5, 0.85)]);
+        }
+        UiIcon::Left => path(&[(0.65, 0.21), (0.34, 0.5), (0.65, 0.79)]),
+        UiIcon::Wrap => {
+            path(&[(0.1, 0.24), (0.88, 0.24)]);
+            path(&[
+                (0.1, 0.5),
+                (0.75, 0.5),
+                (0.85, 0.6),
+                (0.85, 0.7),
+                (0.75, 0.8),
+                (0.48, 0.8),
+            ]);
+            path(&[(0.59, 0.69), (0.48, 0.8), (0.59, 0.91)]);
+        }
+        UiIcon::Copy => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(point(0.32, 0.32), point(0.86, 0.86)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            path(&[(0.16, 0.65), (0.16, 0.14), (0.65, 0.14)]);
+        }
+        UiIcon::Close => {
+            path(&[(0.23, 0.23), (0.77, 0.77)]);
+            path(&[(0.23, 0.77), (0.77, 0.23)]);
+        }
+        UiIcon::Alert => {
+            circle(0.5, 0.5, 0.38);
+            path(&[(0.5, 0.29), (0.5, 0.53)]);
+            painter.circle_filled(point(0.5, 0.69), 1.0, color);
+        }
+        UiIcon::Focus => {
+            for (x, y) in [(0.12, 0.12), (0.88, 0.12), (0.12, 0.88), (0.88, 0.88)] {
+                path(&[(x, 0.5 * y + 0.25), (x, y), (0.5 * x + 0.25, y)]);
+            }
+        }
+        UiIcon::Save => {
+            path(&[
+                (0.14, 0.12),
+                (0.68, 0.12),
+                (0.86, 0.30),
+                (0.86, 0.88),
+                (0.14, 0.88),
+                (0.14, 0.12),
+            ]);
+            path(&[(0.32, 0.12), (0.32, 0.39), (0.66, 0.39), (0.66, 0.12)]);
+            path(&[(0.31, 0.88), (0.31, 0.59), (0.69, 0.59), (0.69, 0.88)]);
+        }
         UiIcon::Add => {
             path(&[(0.20, 0.50), (0.80, 0.50)]);
             path(&[(0.50, 0.20), (0.50, 0.80)]);
@@ -2429,6 +2533,18 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: UiIcon, color: egu
         UiIcon::Search => {
             circle(0.44, 0.43, 0.25);
             path(&[(0.63, 0.62), (0.85, 0.84)]);
+        }
+        UiIcon::FileSearch => {
+            path(&[
+                (0.40, 0.84),
+                (0.17, 0.84),
+                (0.17, 0.11),
+                (0.58, 0.11),
+                (0.78, 0.31),
+                (0.78, 0.38),
+            ]);
+            circle(0.58, 0.59, 0.18);
+            path(&[(0.72, 0.73), (0.89, 0.90)]);
         }
         UiIcon::QuickFile => {
             path(&[
@@ -2650,15 +2766,23 @@ impl Quick {
                 ("New document", Command::New),
                 ("Open file…", Command::OpenDialog),
                 ("Save file", Command::Save),
+                ("Save all", Command::SaveAll),
+                ("Reopen closed tab", Command::Reopen),
+                ("Duplicate line", Command::DuplicateLine),
+                ("Toggle word wrap", Command::ToggleWrap),
                 ("Next tab", Command::NextTab),
                 ("Previous tab", Command::PreviousTab),
                 ("Toggle terminal", Command::ToggleTerminal),
                 ("Edit settings", Command::ConfigEdit),
                 ("Reload settings", Command::ConfigReload),
-                ("Split editor right", Command::Split(false)),
-                ("Split editor down", Command::Split(true)),
-                ("Close editor split", Command::SplitClose),
             ]);
+            if config.workspace.split {
+                commands.extend([
+                    ("Split editor right", Command::Split(false)),
+                    ("Split editor down", Command::Split(true)),
+                    ("Close editor split", Command::SplitClose),
+                ]);
+            }
             if config.workspace.quick_open {
                 commands.push(("Quick open project files…", Command::QuickOpen));
             }
@@ -2924,6 +3048,433 @@ fn minimap(
     None
 }
 
+fn activity_feature(view: ActivityView) -> Feature {
+    match view {
+        ActivityView::Explorer => Feature::Explorer,
+        ActivityView::Outline => Feature::Outline,
+        ActivityView::SourceControl => Feature::SourceControl,
+        ActivityView::Timeline => Feature::Timeline,
+    }
+}
+
+pub(crate) fn visible_button<'a>(config: &'a Config, id: &str) -> Option<&'a Button> {
+    let button = config.buttons.actions.get(id)?;
+    let enabled = |feature| config.workspace.enabled(feature) && Workspace::placed(config, feature);
+    let supported = match button.command.as_ref() {
+        Some(Command::Activity(view)) => {
+            enabled(Feature::Activity) && enabled(activity_feature(*view))
+        }
+        Some(Command::ToggleSearch) => config.interface.enable_search_and_replace,
+        Some(Command::OpenFolderDialog) => enabled(Feature::Explorer),
+        Some(Command::Panel(PanelView::Problems)) => {
+            enabled(Feature::PanelTabs) && enabled(Feature::Problems)
+        }
+        Some(Command::Panel(PanelView::Output)) => {
+            enabled(Feature::PanelTabs) && enabled(Feature::Output)
+        }
+        Some(Command::OpenPalette) => config.workspace.command_palette,
+        Some(Command::QuickOpen) => config.workspace.quick_open,
+        Some(Command::Format) => config.editor.formatter.is_some(),
+        Some(Command::Split(_) | Command::SplitClose | Command::SplitNext) => {
+            enabled(Feature::Split)
+        }
+        _ => true,
+    };
+    (supported && !button.hidden).then_some(button)
+}
+
+impl Button {
+    pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, ink: egui::Color32) {
+        let color = self.color.unwrap_or(ink);
+        if let Some(glyph) = &self.glyph {
+            painter.with_clip_rect(rect).text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(rect.width() * 0.85),
+                color,
+            );
+        } else {
+            draw_icon(painter, rect, self.icon, color);
+        }
+    }
+
+    pub fn tooltip(&self) -> &str {
+        self.tooltip.as_deref().unwrap_or(&self.label)
+    }
+}
+
+pub(crate) fn button_menu(
+    response: &egui::Response,
+    config: &Config,
+    group: ButtonGroup,
+    index: usize,
+) -> Option<Command> {
+    let mut result = None;
+    response.context_menu(|ui| {
+        let names = config.buttons.group(group);
+        let mut save = |ui: &mut Ui, names| {
+            result = Some(Command::ArrangeButtons(group, names));
+            ui.close_menu();
+        };
+        let horizontal = matches!(group, ButtonGroup::Tabs | ButtonGroup::Panel);
+        if let Some(id) = names.get(index) {
+            if let Some(button) = config.buttons.actions.get(id) {
+                ui.strong(&button.label);
+                ui.separator();
+            }
+            for (step, label) in [
+                (-1, if horizontal { "Move left" } else { "Move up" }),
+                (
+                    1,
+                    if horizontal {
+                        "Move right"
+                    } else {
+                        "Move down"
+                    },
+                ),
+            ] {
+                let target = std::iter::successors(index.checked_add_signed(step), |i| {
+                    i.checked_add_signed(step)
+                })
+                .take_while(|&i| i < names.len())
+                .find(|&i| names[i] == "separator" || visible_button(config, &names[i]).is_some());
+                if ui
+                    .add_enabled(target.is_some(), egui::Button::new(label))
+                    .clicked()
+                    && let Some(target) = target
+                {
+                    let mut order = names.to_vec();
+                    order.swap(index, target);
+                    save(ui, order);
+                }
+            }
+            if ui.button("Hide button").clicked() {
+                let mut order = names.to_vec();
+                order.remove(index);
+                save(ui, order);
+            }
+            ui.separator();
+        }
+        let targets: &[ButtonGroup] = if matches!(group, ButtonGroup::Sidebar | ButtonGroup::Footer)
+        {
+            &[
+                ButtonGroup::Sidebar,
+                ButtonGroup::Footer,
+                ButtonGroup::Start,
+                ButtonGroup::Tabs,
+                ButtonGroup::Panel,
+                ButtonGroup::Menu,
+            ]
+        } else {
+            std::slice::from_ref(&group)
+        };
+        for &target in targets {
+            if target == ButtonGroup::Panel && !config.workspace.panel_tabs {
+                continue;
+            }
+            let title = match target {
+                ButtonGroup::Sidebar => "Sidebar",
+                ButtonGroup::Footer => "Bottom of sidebar",
+                ButtonGroup::Start => "Start screen",
+                ButtonGroup::Tabs => "Tab bar",
+                ButtonGroup::Panel => "Panel bar",
+                ButtonGroup::Menu => "Main menu",
+            };
+            ui.menu_button(title, |ui| {
+                let names = config.buttons.group(target);
+                ui.set_min_width(168.0);
+                egui::ScrollArea::vertical()
+                    .max_height((ui.ctx().screen_rect().height() - 110.0).clamp(120.0, 430.0))
+                    .id_salt(target.key())
+                    .show(ui, |ui| {
+                        for id in config.buttons.actions.keys() {
+                            if !target.accepts(id) {
+                                continue;
+                            }
+                            let Some(button) = visible_button(config, id) else {
+                                continue;
+                            };
+                            let mut checked = names.contains(id);
+                            if ui.checkbox(&mut checked, &button.label).changed() {
+                                let mut order = names.to_vec();
+                                if checked {
+                                    order.push(id.clone());
+                                } else {
+                                    order.retain(|name| name != id);
+                                }
+                                result = Some(Command::ArrangeButtons(target, order));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                ui.separator();
+                if ui.button("Reset this group").clicked() {
+                    result = Some(Command::ArrangeButtons(
+                        target,
+                        crate::config::Buttons::default().group(target).to_vec(),
+                    ));
+                    ui.close_menu();
+                }
+            });
+        }
+        ui.separator();
+        if ui.button("Edit config.toml…").clicked() {
+            result = Some(Command::ConfigEdit);
+            ui.close_menu();
+        }
+    });
+    result
+}
+
+impl Workspace {
+    fn is_active(&self, command: &Command, doc: &Document, config: &Config) -> bool {
+        use crate::command::ViewOption;
+        match command {
+            Command::Activity(view) => self.visible(activity_feature(*view), config),
+            Command::Panel(PanelView::Problems) => self.visible(Feature::Problems, config),
+            Command::Panel(PanelView::Output) => self.visible(Feature::Output, config),
+            Command::ToggleTerminal | Command::Panel(PanelView::Terminal) => self.terminal_open,
+            Command::Save => doc.dirty(),
+            Command::ToggleWrap => doc.wrap_lines.unwrap_or(config.editor.wrap_lines),
+            Command::View(view) => match view {
+                ViewOption::Tabs => config.interface.show_tabs,
+                ViewOption::Numbers => config.interface.show_line_numbers,
+                ViewOption::Status => config.interface.show_status_bar,
+                ViewOption::Highlight => config.interface.highlight_current_line,
+                ViewOption::Animations => config.animations.enabled,
+                ViewOption::Minimap => config.workspace.minimap,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn main_menu(&mut self, ui: &mut Ui, doc: &Document, config: &Config) -> Option<Command> {
+        use crate::command::ViewOption;
+        let mut action = None;
+        ui.set_width(264.0);
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 90.0).max(140.0))
+            .show(ui, |ui| {
+                for id in &config.buttons.menu {
+                    match id.as_str() {
+                        "separator" => {
+                            ui.separator();
+                        }
+                        "goto" => {
+                            let input = ui.add(
+                                egui::TextEdit::singleline(&mut self.goto_input)
+                                    .desired_width(ui.available_width() - 10.0)
+                                    .hint_text("Go to line or line:column"),
+                            );
+                            if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let args = ["goto".into(), self.goto_input.trim().into()];
+                                if let Ok(command) = Command::parse(&args, Path::new("")) {
+                                    action = Some(command);
+                                    self.goto_input.clear();
+                                } else {
+                                    input.request_focus();
+                                }
+                            }
+                        }
+                        "text_size" => {
+                            ui.horizontal(|ui| {
+                                ui.label("Text size");
+                                if ui.button("−").clicked() {
+                                    action = Some(Command::View(ViewOption::Smaller));
+                                }
+                                ui.label(format!("{} pt", config.editor.font_size));
+                                if ui.button("+").clicked() {
+                                    action = Some(Command::View(ViewOption::Larger));
+                                }
+                            });
+                        }
+                        _ => {
+                            let Some(button) = visible_button(config, id) else {
+                                continue;
+                            };
+                            let Some(command) = &button.command else {
+                                continue;
+                            };
+                            let palette = config.palette();
+                            let selected = self.is_active(command, doc, config);
+                            let text = egui::RichText::new(format!("    {}", button.label))
+                                .color(button.color.unwrap_or(palette.on_surface));
+                            let mut item = egui::Button::new(text)
+                                .frame(false)
+                                .min_size(egui::vec2(ui.available_width(), 23.0))
+                                .truncate();
+                            if let Some(key) = button.shortcut {
+                                item = item.shortcut_text(ui.ctx().format_shortcut(&key));
+                            }
+                            let response = ui.add(item);
+                            if selected {
+                                ui.painter().circle_filled(
+                                    response.rect.left_center() + egui::vec2(8.0, 0.0),
+                                    2.8,
+                                    palette.primary,
+                                );
+                            }
+                            if response.clicked() {
+                                action = Some(command.clone());
+                            }
+                        }
+                    }
+                }
+            });
+        if action.is_some() && !matches!(action, Some(Command::View(_) | Command::ToggleWrap)) {
+            ui.memory_mut(|mem| mem.close_popup());
+        }
+        action
+    }
+
+    fn button_rail(&mut self, ui: &mut Ui, doc: &Document, config: &Config) -> Option<Command> {
+        let buttons = &config.buttons;
+        let horizontal = ui.layout().is_horizontal();
+        let mut action = None;
+        let mut draw = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::splat(buttons.spacing);
+            let available = ui.available_height();
+            let size = buttons.size;
+            let extent = |id: &str| {
+                if id == "separator" {
+                    9.0 + buttons.spacing
+                } else if visible_button(config, id).is_some() {
+                    size + buttons.spacing
+                } else {
+                    0.0
+                }
+            };
+            let needed: f32 = buttons
+                .sidebar
+                .iter()
+                .chain(&buttons.footer)
+                .map(|id| extent(id))
+                .sum();
+            for group in [ButtonGroup::Sidebar, ButtonGroup::Footer] {
+                if group == ButtonGroup::Footer && !horizontal && available > needed {
+                    ui.add_space(available - needed);
+                }
+                for (index, id) in buttons.group(group).iter().enumerate() {
+                    if id == "separator" {
+                        ui.separator();
+                        continue;
+                    }
+                    let Some(button) = visible_button(config, id) else {
+                        continue;
+                    };
+                    let active = button
+                        .command
+                        .as_ref()
+                        .is_some_and(|cmd| self.is_active(cmd, doc, config));
+                    let width = if buttons.show_labels {
+                        (size + 142.0).min(ui.available_width())
+                    } else {
+                        size
+                    };
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(width, size), egui::Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            active,
+                            &button.label,
+                        )
+                    });
+                    let palette = config.palette();
+                    let hover = ui.ctx().animate_bool_with_time(
+                        response.id.with("hover"),
+                        response.hovered() || response.has_focus(),
+                        ui.style().animation_time,
+                    );
+                    if active || hover > 0.0 {
+                        let fill = if active {
+                            palette.primary_container
+                        } else {
+                            ui.visuals()
+                                .widgets
+                                .hovered
+                                .weak_bg_fill
+                                .gamma_multiply(hover)
+                        };
+                        ui.painter()
+                            .rect_filled(rect.shrink(1.0), buttons.rounding, fill);
+                    }
+                    let ink = if active {
+                        palette.primary
+                    } else {
+                        palette
+                            .on_surface_variant
+                            .lerp_to_gamma(palette.on_surface, hover)
+                    };
+                    let center = rect.left_center() + egui::vec2(size * 0.5, 0.0);
+                    button.paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(center, egui::Vec2::splat(buttons.icon_size)),
+                        ink,
+                    );
+                    if buttons.show_labels {
+                        ui.painter_at(rect).text(
+                            rect.left_center() + egui::vec2(size + 3.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            &button.label,
+                            egui::FontId::proportional(13.0),
+                            ink,
+                        );
+                    }
+                    if let Some(cmd) = &button.command {
+                        if response.clicked() {
+                            if active && matches!(cmd, Command::Activity(_)) {
+                                self.side_hidden = true;
+                                ui.ctx().request_repaint();
+                            } else {
+                                action = Some(cmd.clone());
+                            }
+                        }
+                    } else {
+                        let popup = response.id.with("menu");
+                        if response.clicked() {
+                            ui.memory_mut(|mem| mem.toggle_popup(popup));
+                        }
+                        if let Some(Some(cmd)) = egui::popup::popup_below_widget(
+                            ui,
+                            popup,
+                            &response,
+                            egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| self.main_menu(ui, doc, config),
+                        ) {
+                            action = Some(cmd);
+                        }
+                    }
+                    if let Some(cmd) = button_menu(&response, config, group, index) {
+                        action = Some(cmd);
+                    }
+                    response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_ui(|ui| {
+                            ui.label(button.tooltip());
+                            if let Some(key) = button.shortcut {
+                                ui.weak(ui.ctx().format_shortcut(&key));
+                            }
+                        });
+                }
+            }
+        };
+        if horizontal {
+            draw(ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .id_salt("activity buttons")
+                .show(ui, draw);
+        }
+        action
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -2983,9 +3534,11 @@ mod tests {
         let finish = |app: &mut Synth| {
             until(|| {
                 app.poll_workspace(&ctx);
-                app.workspace.explorer.as_ref().is_some_and(|explorer| {
-                    explorer.mutation.is_none() && explorer.directory.is_none()
-                })
+                app.poll_open_files(&ctx);
+                app.opening.is_none()
+                    && app.workspace.explorer.as_ref().is_some_and(|explorer| {
+                        explorer.mutation.is_none() && explorer.directory.is_none()
+                    })
             })
         };
         assert!(
@@ -3200,7 +3753,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    workspace.show_default(ctx, documents.current(), config, true);
+                    workspace.show_default(ctx, &documents, config, true);
                     width = ctx.available_rect().left();
                 },
             );
@@ -3422,9 +3975,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    commands =
-                        app.workspace
-                            .show_default(ctx, app.documents.current(), &app.config, true);
+                    commands = app
+                        .workspace
+                        .show_default(ctx, &app.documents, &app.config, true);
                 },
             );
             (output.shapes, commands)
@@ -3722,6 +4275,10 @@ Esc = "synth terminal toggle-edit"
         let mut app = Synth::new(&ctx, directory.path().join("synth-test"), settings);
         app.execute(&ctx, Command::Open(file.into_os_string()))
             .unwrap();
+        until(|| {
+            app.poll_open_files(&ctx);
+            app.opening.is_none()
+        });
         app.execute(&ctx, Command::Activity(ActivityView::Outline))
             .unwrap();
         assert!(app.workspace.visible(Feature::Outline, &app.config));
@@ -3738,7 +4295,7 @@ Esc = "synth terminal toggle-edit"
                 |ctx| {
                     app.poll_workspace(ctx);
                     app.workspace
-                        .show_default(ctx, app.documents.current(), &app.config, true);
+                        .show_default(ctx, &app.documents, &app.config, true);
                 },
             );
         };
@@ -3785,6 +4342,10 @@ Esc = "synth terminal toggle-edit"
 
         app.execute(&ctx, Command::Open(json.into_os_string()))
             .unwrap();
+        until(|| {
+            app.poll_open_files(&ctx);
+            app.opening.is_none()
+        });
         app.execute(&ctx, Command::Panel(PanelView::Problems))
             .unwrap();
         until(|| {
@@ -3864,6 +4425,10 @@ Esc = "synth terminal toggle-edit"
         let mut app = Synth::new(&ctx, folder.path().join("synth-test"), settings);
         app.execute(&ctx, Command::Open(file.into_os_string()))
             .unwrap();
+        until(|| {
+            app.poll_open_files(&ctx);
+            app.opening.is_none()
+        });
         for (query, expected) in [
             (GitQuery::Status, "?? untracked.txt"),
             (GitQuery::Timeline, "Original subject"),

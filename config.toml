@@ -12,10 +12,14 @@ wrap_lines = true
 recover_unsaved_documents = true
 
 [interface]
+show_sidebar = true
+show_start_actions = true
 show_tabs = false
 show_line_numbers = true
 show_line_number_divider = false
 syntax_highlighting = true
+syntax_max_bytes = 1048576
+highlight_current_line = true
 show_status_bar = true
 status_bar_height = 26.0
 status_bar_font_size = 12.0
@@ -74,6 +78,7 @@ minimap_syntax_colors = true # Uses syntax highlighting for supported small file
 "Ctrl+Space" = "synth complete"
 Esc = ["synth dialog cancel", "synth search close", "synth terminal toggle-edit"]
 Enter = "synth search next"
+"Shift+Enter" = "synth search previous"
 "Ctrl+Shift+C" = "synth terminal copy"
 "Shift+Esc" = "synth terminal hide"
 "Ctrl+Equals" = ["synth terminal zoom in", "synth zoom in"]
@@ -121,3 +126,21 @@ width_scale = 1.0
 appearance = "solid" # glow, ribbon, solid
 direction = "out"
 style = "cubic"
+
+[buttons]
+sidebar = ["menu", "new", "open", "save", "separator", "explorer", "search", "quick_open", "source_control", "timeline", "outline"]
+footer = ["palette", "terminal", "focus", "settings"]
+start = []
+tabs = []
+panel = ["problems", "output", "terminal"]
+menu = ["new", "open", "folder", "save", "save_all", "close", "reopen", "separator", "search", "duplicate", "format", "goto", "separator", "wrap", "numbers", "highlight", "tabs", "status", "minimap", "focus", "animations", "text_size", "separator", "split_right", "split_down", "close_pane", "settings", "reload_settings"]
+size = 36
+icon_size = 21
+spacing = 4
+rounding = 7
+show_labels = false
+show_shortcuts = true
+
+[buttons.items.palette]
+icon = "keyboard"
+label = "Command palette"

@@ -41,25 +41,12 @@ impl Dock {
         }
     }
 
-    pub fn show(
-        self,
-        ctx: &egui::Context,
-        id: egui::Id,
-        size: f32,
-        frame: egui::Frame,
-        separator: bool,
-        contents: impl FnOnce(&mut Ui),
-    ) {
-        self.show_sized(ctx, id, size, frame, separator, None, contents);
-    }
-
     pub fn show_sized(
         self,
         ctx: &egui::Context,
         id: egui::Id,
         size: f32,
         frame: egui::Frame,
-        separator: bool,
         resize: Option<std::ops::RangeInclusive<f32>>,
         contents: impl FnOnce(&mut Ui),
     ) {
@@ -77,7 +64,7 @@ impl Dock {
                     Self::Top => egui::TopBottomPanel::top(id),
                     _ => egui::TopBottomPanel::bottom(id),
                 }
-                .show_separator_line(separator)
+                .show_separator_line(false)
                 .frame(frame);
                 let panel = if let Some(range) = resize {
                     panel
@@ -94,7 +81,7 @@ impl Dock {
                     Self::Left => egui::SidePanel::left(id),
                     _ => egui::SidePanel::right(id),
                 }
-                .show_separator_line(separator)
+                .show_separator_line(false)
                 .frame(frame);
                 let panel = if let Some(range) = resize {
                     panel.resizable(true).default_width(size).width_range(range)
@@ -364,18 +351,7 @@ impl Layout {
     pub fn resolve_actions(&mut self, directory: &Path) -> Result<(), String> {
         for panel in &mut self.panels {
             for (index, widget) in panel.widgets.iter_mut().enumerate() {
-                let parse = |text: &str| -> Result<Command, String> {
-                    let words = shell_words::split(text).map_err(|error| error.to_string())?;
-                    if !words.first().is_some_and(|word| word == "synth") || text.contains('\0') {
-                        return Err("expected a built-in command beginning with synth".into());
-                    }
-                    let args = words
-                        .into_iter()
-                        .skip(1)
-                        .map(Into::into)
-                        .collect::<Vec<_>>();
-                    Command::parse(&args, directory)
-                };
+                let parse = |text: &str| Command::parse_button(text, directory);
                 let result = match widget {
                     Widget::Button {
                         command, action, ..
@@ -426,12 +402,13 @@ impl Layout {
             let id = egui::Id::new((
                 "custom layout",
                 &panel.id,
+                panel.dock as u8,
                 panel.size.to_bits(),
                 panel.resizable,
             ));
             let available = panel.dock.span(ctx.available_rect());
             let size = panel.size.min((available - 64.0).max(0.0));
-            let padding = panel.style.padding.min(((size - 1.0) / 2.0).max(0.0) as u8) as i8;
+
             if size <= 0.0 {
                 continue;
             }
@@ -441,98 +418,93 @@ impl Layout {
                 .map_or(palette.surface_container, |color| color.0);
             let frame = egui::Frame::NONE.fill(background);
             let max = (available - 64.0).max(0.0);
-            let resize = (panel.resizable && max > 48.0).then(|| 48.0..=max);
-            panel
-                .dock
-                .show_sized(ctx, id, size, frame, false, resize, |ui| {
-                    let rect = ui.max_rect().shrink(f32::from(padding));
-                    if !rect.is_positive() {
-                        return;
+            let minimum = if panel.dock.horizontal() { 24.0 } else { 48.0 };
+            let resize = (panel.resizable && max > minimum).then_some(minimum..=max);
+            panel.dock.show_sized(ctx, id, size, frame, resize, |ui| {
+                let span = panel.dock.span(ui.max_rect());
+                let padding = f32::from(panel.style.padding).min(((span - 1.0) / 2.0).max(0.0));
+                let rect = ui.max_rect().shrink(padding);
+                if !rect.is_positive() {
+                    return;
+                }
+                let horizontal = panel.dock.horizontal();
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                if let Some(foreground) = panel.style.foreground {
+                    ui.visuals_mut().override_text_color = Some(foreground.0);
+                }
+                ui.style_mut().override_font_id = Some(FontId::proportional(panel.style.font_size));
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(panel.style.spacing);
+                if let [Widget::Workspace { feature }] = panel.widgets.as_slice()
+                    && matches!(
+                        feature,
+                        Feature::Explorer
+                            | Feature::Outline
+                            | Feature::SourceControl
+                            | Feature::Timeline
+                            | Feature::Minimap
+                            | Feature::Problems
+                            | Feature::Output
+                    )
+                {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        events.extend(workspace.show(*feature, ui, documents.current(), config));
+                    });
+                    return;
+                }
+                let scroll = if horizontal {
+                    ScrollArea::horizontal()
+                } else {
+                    ScrollArea::vertical()
+                };
+                let contents = if horizontal {
+                    egui::Layout::left_to_right(Align::Center)
+                } else {
+                    egui::Layout::top_down(Align::Center)
+                };
+                let along = |rect: egui::Rect| {
+                    if horizontal {
+                        rect.width()
+                    } else {
+                        rect.height()
                     }
-                    let horizontal = panel.dock.horizontal();
-                    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                    ui.set_clip_rect(ui.clip_rect().intersect(rect));
-                    if let Some(foreground) = panel.style.foreground {
-                        ui.visuals_mut().override_text_color = Some(foreground.0);
-                    }
-                    ui.style_mut().override_font_id =
-                        Some(FontId::proportional(panel.style.font_size));
-                    ui.spacing_mut().item_spacing = egui::Vec2::splat(panel.style.spacing);
-                    if let [Widget::Workspace { feature }] = panel.widgets.as_slice()
-                        && matches!(
-                            feature,
-                            Feature::Explorer
-                                | Feature::Outline
-                                | Feature::SourceControl
-                                | Feature::Timeline
-                                | Feature::Minimap
-                                | Feature::Problems
-                                | Feature::Output
-                        )
-                    {
-                        ui.add_enabled_ui(enabled, |ui| {
-                            events.extend(workspace.show(
-                                *feature,
-                                ui,
-                                documents.current(),
-                                config,
-                            ));
+                };
+                let measured_id = id.with("contents size");
+                scroll
+                    .auto_shrink([false, false])
+                    .show_viewport(&mut ui, |ui, viewport| {
+                        let measured = ctx.data_mut(|data| data.get_temp::<f32>(measured_id));
+                        let offset = measured.map_or(0.0, |measured| {
+                            panel
+                                .style
+                                .align
+                                .offset((along(viewport) - measured).max(0.0))
                         });
-                        return;
-                    }
-                    let scroll = if horizontal {
-                        ScrollArea::horizontal()
-                    } else {
-                        ScrollArea::vertical()
-                    };
-                    let contents = if horizontal {
-                        egui::Layout::left_to_right(Align::Center)
-                    } else {
-                        egui::Layout::top_down(Align::Center)
-                    };
-                    let along = |rect: egui::Rect| {
-                        if horizontal {
-                            rect.width()
-                        } else {
-                            rect.height()
-                        }
-                    };
-                    let measured_id = id.with("contents size");
-                    scroll
-                        .auto_shrink([false, false])
-                        .show_viewport(&mut ui, |ui, viewport| {
-                            let measured = ctx.data_mut(|data| data.get_temp::<f32>(measured_id));
-                            let offset = measured.map_or(0.0, |measured| {
-                                panel
-                                    .style
-                                    .align
-                                    .offset((along(viewport) - measured).max(0.0))
-                            });
-                            ui.with_layout(contents, |ui| {
-                                ui.add_space(offset);
-                                let widgets = ui.add_enabled_ui(enabled, |ui| {
-                                    for (index, widget) in panel.widgets.iter().enumerate() {
-                                        ui.push_id(index, |ui| {
-                                            events.extend(widget.show(
-                                                ui,
-                                                documents,
-                                                config,
-                                                &panel.style,
-                                                workspace,
-                                            ));
-                                        });
-                                    }
-                                });
-                                let length = along(widgets.response.rect);
-                                if !matches!(panel.style.align, Alignment::Start)
-                                    && measured != Some(length)
-                                {
-                                    ctx.data_mut(|data| data.insert_temp(measured_id, length));
-                                    ctx.request_repaint();
+                        ui.with_layout(contents, |ui| {
+                            ui.add_space(offset);
+                            let widgets = ui.add_enabled_ui(enabled, |ui| {
+                                for (index, widget) in panel.widgets.iter().enumerate() {
+                                    ui.push_id(index, |ui| {
+                                        events.extend(widget.show(
+                                            ui,
+                                            documents,
+                                            config,
+                                            &panel.style,
+                                            workspace,
+                                        ));
+                                    });
                                 }
                             });
+                            let length = along(widgets.response.rect);
+                            if !matches!(panel.style.align, Alignment::Start)
+                                && measured != Some(length)
+                            {
+                                ctx.data_mut(|data| data.insert_temp(measured_id, length));
+                                ctx.request_repaint();
+                            }
                         });
-                });
+                    });
+            });
         }
         events
     }
@@ -674,17 +646,44 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                Dock::Left.show(
+                Dock::Left.show_sized(
                     ctx,
                     egui::Id::new("sidebar"),
                     248.0,
                     egui::Frame::NONE.inner_margin(5),
-                    false,
+                    None,
                     |ui| assert_eq!(ui.max_rect().width(), 238.0),
                 );
                 assert_eq!(ctx.available_rect().left(), 248.0);
             },
         );
+    }
+
+    #[test]
+    fn compact_resizable_toolbar_keeps_its_configured_height() {
+        let config: Config = toml::from_str(
+            r#"
+[[layout.panels]]
+id = "compact"
+dock = "top"
+size = 30
+resizable = true
+widgets = [{ kind = "label", text = "Synth" }]
+"#,
+        )
+        .unwrap();
+        let layout = config.layout.as_ref().unwrap();
+        layout.validate().unwrap();
+        let _ = egui::Context::default().run(Default::default(), |ctx| {
+            layout.show(
+                ctx,
+                &Documents::default(),
+                &config,
+                true,
+                &mut Workspace::default(),
+            );
+            assert_eq!(ctx.available_rect().top(), 30.0);
+        });
     }
 
     #[test]
@@ -705,7 +704,6 @@ mod tests {
                         egui::Id::new("resize"),
                         140.0,
                         egui::Frame::NONE.inner_margin(5),
-                        false,
                         Some(72.0..=500.0),
                         |_| {},
                     );
@@ -788,7 +786,7 @@ mod tests {
                             } else {
                                 assert!(
                                     workspace
-                                        .show_default(ctx, documents.current(), &config, true)
+                                        .show_default(ctx, &documents, &config, true)
                                         .is_empty()
                                 );
                                 workspace.show_default_minimap(

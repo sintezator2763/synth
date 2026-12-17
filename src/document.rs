@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -157,7 +158,56 @@ impl Draft {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Edit {
+    pub line: usize,
+    pub old_last: usize,
+    pub new_last: usize,
+    pub start: usize,
+    pub old_end: usize,
+    pub new_end: usize,
+}
+
+struct Change {
+    start: usize,
+    before: String,
+    after: String,
+    ending: LineEnding,
+    next_ending: LineEnding,
+}
+
+#[derive(Default)]
+struct History {
+    past: std::collections::VecDeque<Change>,
+    future: Vec<Change>,
+    bytes: usize,
+}
+
+impl History {
+    fn push(&mut self, change: Change) {
+        for discarded in self.future.drain(..) {
+            self.bytes -= discarded.before.len() + discarded.after.len();
+        }
+        self.bytes += change.before.len() + change.after.len();
+        self.past.push_back(change);
+        while self.past.len() > 1 && (self.bytes > 64 * 1024 * 1024 || self.past.len() > 4096) {
+            if let Some(discarded) = self.past.pop_front() {
+                self.bytes -= discarded.before.len() + discarded.after.len();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LineCheckpoints {
+    line: usize,
+    bytes: Vec<usize>,
+}
+
 pub struct Document {
+    checkpoints: std::cell::RefCell<LineCheckpoints>,
+    history: Option<Box<History>>,
+    pub last_edit: Option<Edit>,
     pub id: u64,
     pub revision: u64,
     pub wrap_lines: Option<bool>,
@@ -165,7 +215,8 @@ pub struct Document {
     pub text: String,
     pub cursor: usize,
     pub selection: Option<Range<usize>>,
-    saved: String,
+    saved: Arc<String>,
+    pub save_generation: u64,
     pub dismissed_disk_change: Option<DiskChange>,
     dirty: bool,
     encoding: Encoding,
@@ -184,12 +235,16 @@ impl Document {
         Self {
             id,
             revision: 0,
+            last_edit: None,
+            history: None,
+            checkpoints: Default::default(),
             wrap_lines: None,
             path: None,
             text: String::new(),
             cursor: 0,
             selection: None,
-            saved: String::new(),
+            saved: Arc::default(),
+            save_generation: 0,
             dismissed_disk_change: None,
             dirty: false,
             encoding: Encoding::Utf8,
@@ -234,7 +289,7 @@ impl Document {
         }
         let mut document = Self::empty(0);
         document.text = text;
-        document.saved.clone_from(&document.text);
+        document.saved = Arc::new(document.text.clone());
         document.ending = LineEnding::detect(&document.text);
         document.encoding = detected;
         document.saved_encoding = detected;
@@ -257,7 +312,7 @@ impl Document {
         Draft {
             path: self.path.as_ref().map(|path| path.as_os_str().to_owned()),
             text: self.text.clone(),
-            saved: self.saved.clone(),
+            saved: (*self.saved).clone(),
             bom: self.encoding == Encoding::Utf8Bom,
             encoding: Some(self.encoding),
             saved_encoding: Some(self.saved_encoding),
@@ -284,12 +339,15 @@ impl Document {
     }
 
     fn mark_changed(&mut self) {
+        self.checkpoints.get_mut().bytes.clear();
+        self.last_edit = None;
         self.revision += 1;
-        self.dirty = self.encoding != self.saved_encoding || self.text != self.saved;
+        self.dirty = self.encoding != self.saved_encoding || self.text != *self.saved;
     }
 
     pub fn text_changed(&mut self) {
         self.reindex_from(0);
+        self.history = Self::large(self.text.len(), self.line_count()).then(Default::default);
         self.mark_changed();
     }
 
@@ -312,7 +370,86 @@ impl Document {
         self.line_ends.push(self.char_count);
     }
 
+    fn large(bytes: usize, lines: usize) -> bool {
+        bytes >= 512 * 1024 || lines >= 8192
+    }
+
+    pub fn prepare_paste(&mut self, text: &str) {
+        if self.history.is_none()
+            && Self::large(
+                self.text.len() + text.len(),
+                self.line_count() + text.as_bytes().iter().filter(|&&b| b == b'\n').count(),
+            )
+        {
+            self.history = Some(Default::default());
+            if self.selection.is_none() {
+                self.selection.clone_from(&self.selected_range);
+            }
+        }
+    }
+
+    pub fn virtualized(&self) -> bool {
+        self.history.is_some()
+    }
+
+    pub fn line_range(&self, line: usize) -> Range<usize> {
+        self.line_starts[line]..self.line_ends[line]
+    }
+
+    pub fn line_index(&self, cursor: usize) -> usize {
+        self.position_at(cursor).0 - 1
+    }
+
+    pub fn slice_chars(&self, range: Range<usize>) -> &str {
+        &self.text[self.byte_at_char(range.start)..self.byte_at_char(range.end)]
+    }
+
+    pub fn replay(&mut self, redo: bool) {
+        let Some(mut history) = self.history.take() else {
+            return;
+        };
+        let change = if redo {
+            history.future.pop()
+        } else {
+            history.past.pop_back()
+        };
+        if let Some(change) = change {
+            let (remove, insert, ending) = if redo {
+                (&change.before, &change.after, change.next_ending)
+            } else {
+                (&change.after, &change.before, change.ending)
+            };
+            let start = change.start;
+            let count = self.apply_chars(start..start + remove.chars().count(), insert, false);
+            self.ending = ending;
+            self.move_cursor(self.edit_cursor(start + count));
+            if redo {
+                history.past.push_back(change);
+            } else {
+                history.future.push(change);
+            }
+        }
+        self.history = Some(history);
+    }
+
+    fn shift_lines(&mut self, from: usize, chars: isize, bytes: isize) {
+        fn shift(offsets: &mut [usize], delta: isize) {
+            if delta != 0 {
+                for offset in offsets {
+                    *offset = offset.saturating_add_signed(delta);
+                }
+            }
+        }
+        shift(&mut self.line_starts[from..], chars);
+        shift(&mut self.line_ends[from..], chars);
+        shift(&mut self.byte_starts[from..], bytes);
+    }
+
     pub fn replace_chars(&mut self, range: Range<usize>, replacement: &str) -> usize {
+        self.apply_chars(range, replacement, true)
+    }
+
+    fn apply_chars(&mut self, range: Range<usize>, replacement: &str, record: bool) -> usize {
         let start = range.start.min(self.char_count);
         let end = range.end.min(self.char_count).max(start);
         let bytes = self.byte_at_char(start)..self.byte_at_char(end);
@@ -320,18 +457,46 @@ impl Document {
         if self.text[bytes.clone()] == *replacement {
             return count;
         }
-        let line = self.position_at(start).0 - 1;
-        let last = self.position_at(end).0 - 1;
-        if line == last && !replacement.contains('\n') {
-            let delta_chars = count as isize - (end - start) as isize;
-            let delta_bytes = replacement.len() as isize - bytes.len() as isize;
-            self.text.replace_range(bytes, replacement);
-            self.char_count = self.char_count.saturating_add_signed(delta_chars);
-            for next in line + 1..self.line_starts.len() {
-                self.line_starts[next] = self.line_starts[next].saturating_add_signed(delta_chars);
-                self.byte_starts[next] = self.byte_starts[next].saturating_add_signed(delta_bytes);
-                self.line_ends[next] = self.line_ends[next].saturating_add_signed(delta_chars);
+        let line = self.line_index(start);
+        let last = self.line_index(end);
+        let new_lines = replacement
+            .as_bytes()
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        let edit = Edit {
+            line,
+            old_last: last,
+            new_last: line + new_lines,
+            start: bytes.start,
+            old_end: bytes.end,
+            new_end: bytes.start + replacement.len(),
+        };
+        if record {
+            if self.history.is_none()
+                && Self::large(
+                    self.text.len() - bytes.len() + replacement.len(),
+                    self.line_count() - (last - line) + new_lines,
+                )
+            {
+                self.history = Some(Default::default());
             }
+            if let Some(history) = &mut self.history {
+                history.push(Change {
+                    start,
+                    before: self.text[bytes.clone()].to_owned(),
+                    after: replacement.to_owned(),
+                    ending: self.ending,
+                    next_ending: self.ending,
+                });
+            }
+        }
+        let delta_chars = count as isize - (end - start) as isize;
+        let delta_bytes = replacement.len() as isize - bytes.len() as isize;
+        self.text.replace_range(bytes, replacement);
+        self.char_count = self.char_count.saturating_add_signed(delta_chars);
+        self.shift_lines(last + 1, delta_chars, delta_bytes);
+        if line == last && new_lines == 0 {
             self.line_ends[line] = self
                 .line_starts
                 .get(line + 1)
@@ -339,16 +504,12 @@ impl Document {
                     let byte = self.byte_starts[line + 1];
                     next - 1 - usize::from(self.text[..byte].ends_with("\r\n"))
                 });
-        } else if let Some(&suffix) = self.byte_starts.get(last + 1) {
-            let delta_chars = count as isize - (end - start) as isize;
-            let delta_bytes = replacement.len() as isize - bytes.len() as isize;
-            self.text.replace_range(bytes, replacement);
+        } else if let Some(&changed_end) = self.byte_starts.get(last + 1) {
             let mut byte = self.byte_starts[line];
             let mut chars = self.line_starts[line];
             let mut starts = Vec::new();
             let mut ends = Vec::new();
             let mut byte_starts = Vec::new();
-            let changed_end = suffix.saturating_add_signed(delta_bytes);
             for row in self.text[byte..changed_end].split_inclusive('\n') {
                 byte_starts.push(byte);
                 starts.push(chars);
@@ -356,22 +517,14 @@ impl Document {
                 chars += row.chars().count();
                 ends.push(chars - 1 - usize::from(row.ends_with("\r\n")));
             }
-            for index in last + 1..self.line_starts.len() {
-                self.line_starts[index] =
-                    self.line_starts[index].saturating_add_signed(delta_chars);
-                self.line_ends[index] = self.line_ends[index].saturating_add_signed(delta_chars);
-                self.byte_starts[index] =
-                    self.byte_starts[index].saturating_add_signed(delta_bytes);
-            }
             self.line_starts.splice(line..=last, starts);
             self.line_ends.splice(line..=last, ends);
             self.byte_starts.splice(line..=last, byte_starts);
-            self.char_count = self.char_count.saturating_add_signed(delta_chars);
         } else {
-            self.text.replace_range(bytes, replacement);
             self.reindex_from(line);
         }
         self.mark_changed();
+        self.last_edit = Some(edit);
         count
     }
 
@@ -381,10 +534,47 @@ impl Document {
         }
         let line = self.position_at(index).0 - 1;
         let start = self.byte_starts[line];
-        self.text[start..]
+        let offset = index - self.line_starts[line];
+        let next_byte = self
+            .byte_starts
+            .get(line + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        let next_char = self
+            .line_starts
+            .get(line + 1)
+            .copied()
+            .unwrap_or(self.char_count);
+        if next_byte - start == next_char - self.line_starts[line] {
+            return start + offset;
+        }
+        let (base, remaining) = if offset >= 4096 {
+            const STEP: usize = 512;
+            let mut index = self.checkpoints.borrow_mut();
+            if index.line != line || index.bytes.is_empty() {
+                index.line = line;
+                index.bytes.clear();
+                index.bytes.extend(
+                    self.text[start..next_byte]
+                        .char_indices()
+                        .step_by(STEP)
+                        .map(|(byte, _)| start + byte),
+                );
+            }
+            (index.bytes[offset / STEP], offset % STEP)
+        } else {
+            (start, offset)
+        };
+        self.text[base..next_byte]
             .char_indices()
-            .nth(index - self.line_starts[line])
-            .map_or(self.text.len(), |(byte, _)| start + byte)
+            .nth(remaining)
+            .map_or(next_byte, |(byte, _)| base + byte)
+    }
+
+    pub fn char_at_byte(&self, byte: usize) -> usize {
+        let byte = self.text.floor_char_boundary(byte.min(self.text.len()));
+        let line = self.byte_starts.partition_point(|&start| start <= byte) - 1;
+        self.line_starts[line] + self.text[self.byte_starts[line]..byte].chars().count()
     }
 
     pub fn line_count(&self) -> usize {
@@ -559,18 +749,22 @@ impl Document {
     }
 
     pub fn replace_formatted(&mut self, text: String, cursor: (usize, usize)) -> Reply {
-        self.text = text;
-        self.set_ending_at(self.ending, cursor)
+        self.set_ending_at(Some(text), self.ending, cursor)
     }
 
     pub fn set_ending(&mut self, ending: LineEnding) -> Reply {
-        self.set_ending_at(ending, self.position())
+        self.set_ending_at(None, ending, self.position())
     }
 
-    fn set_ending_at(&mut self, ending: LineEnding, cursor: (usize, usize)) -> Reply {
-        self.ending = ending;
-        let mut text = String::with_capacity(self.text.len());
-        for row in self.text.split_inclusive('\n') {
+    fn set_ending_at(
+        &mut self,
+        source: Option<String>,
+        ending: LineEnding,
+        cursor: (usize, usize),
+    ) -> Reply {
+        let source = source.as_deref().unwrap_or(&self.text);
+        let mut text = String::with_capacity(source.len());
+        for row in source.split_inclusive('\n') {
             if let Some(content) = row.strip_suffix('\n') {
                 text.push_str(content.strip_suffix('\r').unwrap_or(content));
                 text.push_str(ending.separator());
@@ -578,8 +772,22 @@ impl Document {
                 text.push_str(row);
             }
         }
-        self.text = text;
-        self.text_changed();
+        if self.virtualized() {
+            if text != self.text {
+                self.replace_chars(0..self.char_count, &text);
+                if let Some(change) = self
+                    .history
+                    .as_mut()
+                    .and_then(|history| history.past.back_mut())
+                {
+                    change.next_ending = ending;
+                }
+            }
+        } else {
+            self.text = text;
+            self.text_changed();
+        }
+        self.ending = ending;
         self.goto(cursor.0.min(self.line_count()), cursor.1)?;
         Ok(format!("Line endings: {}", ending.label()))
     }
@@ -596,28 +804,38 @@ impl Document {
         )
     }
 
-    pub fn disk_change(&self) -> Option<DiskChange> {
-        let path = self.path.as_ref()?;
-        if !path.is_file() {
-            return Some(DiskChange::Unavailable);
+    pub fn disk_check(
+        &self,
+    ) -> impl FnOnce(&dyn Fn() -> bool) -> Option<DiskChange> + Send + 'static {
+        let path = self.path.clone();
+        let encoding = self.saved_encoding;
+        let saved = self.saved.clone();
+        move |canceled| {
+            let path = path?;
+            let Ok(bytes) = read_file_in_chunks(&path, canceled) else {
+                return Some(DiskChange::Unavailable);
+            };
+            let Ok((text, bom)) = decode_file(&path, Some(encoding), bytes) else {
+                return Some(DiskChange::Unavailable);
+            };
+            if text == *saved && bom == encoding {
+                return None;
+            }
+            let mut hash = DefaultHasher::new();
+            text.hash(&mut hash);
+            bom.hash(&mut hash);
+            Some(DiskChange::Modified(hash.finish()))
         }
-        let Ok((text, bom)) = read_file(path, Some(self.saved_encoding)) else {
-            return Some(DiskChange::Unavailable);
-        };
-        if text == self.saved && bom == self.saved_encoding {
-            return None;
-        }
-        let mut hash = DefaultHasher::new();
-        text.hash(&mut hash);
-        bom.hash(&mut hash);
-        Some(DiskChange::Modified(hash.finish()))
     }
 
     pub fn save(&mut self, destination: Option<&Path>) -> Reply {
         let target = match destination {
             Some(destination) => {
                 let name = destination.file_name().ok_or("Expected a file path")?;
-                let directory = destination.parent().ok_or("Expected a parent directory")?;
+                let directory = destination
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
                 fs::canonicalize(directory)
                     .map_err(|error| file_error(directory, error))?
                     .join(name)
@@ -637,7 +855,7 @@ impl Document {
             .map_err(|error| file_error(&target, error))?;
         if replace {
             let (disk, bom) = read_file(&target, Some(self.saved_encoding))?;
-            if disk != self.saved || bom != self.saved_encoding {
+            if disk != *self.saved || bom != self.saved_encoding {
                 return Err(format!(
                     "{} changed on disk. Use synth saveas PATH to save a copy.",
                     target.display()
@@ -662,7 +880,12 @@ impl Document {
         }
         .map_err(|error| file_error(&target, error.error))?;
 
-        self.saved.clone_from(&self.text);
+        if let Some(saved) = Arc::get_mut(&mut self.saved) {
+            saved.clone_from(&self.text);
+        } else {
+            self.saved = Arc::new(self.text.clone());
+        }
+        self.save_generation += 1;
         self.saved_encoding = self.encoding;
         self.dismissed_disk_change = None;
         self.dirty = false;
@@ -683,12 +906,17 @@ impl Document {
         let found = self.text[start_byte..]
             .find(&query)
             .map(|offset| start_byte + offset)
-            .or_else(|| self.text.find(&query));
+            .or_else(|| {
+                let limit = start_byte
+                    .saturating_add(query.len() - 1)
+                    .min(self.text.len());
+                self.text[..self.text.floor_char_boundary(limit)].find(&query)
+            });
         let Some(byte) = found else {
             self.search = Some((query, 0));
             return Err("No match found".into());
         };
-        let start = self.text[..byte].chars().count();
+        let start = self.char_at_byte(byte);
         self.cursor = start + query.chars().count();
         self.selection = Some(start..self.cursor);
         self.search = Some((query, self.cursor));
@@ -715,15 +943,22 @@ fn read_file_in_chunks(path: &Path, canceled: &dyn Fn() -> bool) -> io::Result<V
         options.custom_flags(libc::O_NONBLOCK);
     }
     let mut file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::other("Expected a regular file"));
     }
     let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(metadata.len().min(64 * 1024 * 1024) as usize)
+        .map_err(io::Error::other)?;
     let mut chunk = [0; 64 * 1024];
     while !canceled() {
         match file.read(&mut chunk) {
             Ok(0) => return Ok(bytes),
-            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Ok(count) => {
+                bytes.try_reserve(count).map_err(io::Error::other)?;
+                bytes.extend_from_slice(&chunk[..count]);
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
@@ -804,6 +1039,10 @@ impl Default for Documents {
 }
 
 impl Documents {
+    pub fn tab_stamp(&self) -> (u64, usize) {
+        (self.next_id, self.items.len())
+    }
+
     pub fn current(&self) -> &Document {
         &self.items[self.active]
     }
@@ -872,7 +1111,7 @@ impl Documents {
         self.next_id += 1;
         document.path = draft.path.map(PathBuf::from);
         document.text = draft.text;
-        document.saved = draft.saved;
+        document.saved = Arc::new(draft.saved);
         document.encoding = draft.encoding.unwrap_or(if draft.bom {
             Encoding::Utf8Bom
         } else {
@@ -883,14 +1122,14 @@ impl Documents {
             .ending
             .unwrap_or_else(|| LineEnding::detect(&document.text));
         document.text_changed();
-        document.move_cursor(draft.cursor.min(document.char_count));
+        document.move_cursor(document.edit_cursor(draft.cursor));
         let existing = self.items.iter().position(|open| {
             !open.dirty() && document.path.is_some() && open.path == document.path
         });
         if let Some(index) = existing.or_else(|| {
             self.items
                 .iter()
-                .position(|open| open.id == 0 && !open.dirty())
+                .position(|open| open.id == 0 && open.path.is_none() && !open.dirty())
         }) {
             self.items[index] = document;
             self.active = index;
@@ -920,14 +1159,14 @@ impl Documents {
         let reply = format!("Reloaded {}", path.display());
         let cursor = document.cursor;
         document.text = text;
-        document.saved.clone_from(&document.text);
+        document.saved = Arc::new(document.text.clone());
         document.encoding = bom;
         document.saved_encoding = bom;
         document.ending = LineEnding::detect(&document.text);
         document.text_changed();
         document.search = None;
         document.dismissed_disk_change = None;
-        document.move_cursor(cursor.min(document.char_count));
+        document.move_cursor(document.edit_cursor(cursor));
         document.id = self.next_id;
         self.next_id += 1;
         Ok(reply)
@@ -1204,6 +1443,21 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_draft_keeps_the_first_saved_document_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut docs = Documents::default();
+        docs.current_mut().replace_chars(0..0, "saved");
+        docs.save(Some(&dir.path().join("first.txt"))).unwrap();
+        let mut draft = Document::empty(42);
+        draft.replace_chars(0..0, "я\r\n猫");
+        draft.cursor = 2;
+        docs.restore_draft(draft.draft());
+        assert_eq!(docs.items.len(), 2);
+        assert_eq!(docs.items[0].text, "saved");
+        assert_eq!(docs.current().cursor, 1);
+    }
+
+    #[test]
     fn restore_prefers_matching_file_to_unused_initial_tab() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes");
@@ -1271,15 +1525,18 @@ mod tests {
         let document = documents.current_mut();
         document.text.push_str(" edit");
         document.text_changed();
-        assert_eq!(document.disk_change(), None);
+        assert_eq!(document.disk_check()(&|| false), None);
 
         fs::write(&path, "\u{feff}initial").unwrap();
-        let bom_change = document.disk_change();
+        let bom_change = document.disk_check()(&|| false);
         assert!(matches!(bom_change, Some(DiskChange::Modified(_))));
         fs::write(&path, "initial edit").unwrap();
-        assert_ne!(document.disk_change(), bom_change);
+        assert_ne!(document.disk_check()(&|| false), bom_change);
         fs::remove_file(&path).unwrap();
-        assert_eq!(document.disk_change(), Some(DiskChange::Unavailable));
+        assert_eq!(
+            document.disk_check()(&|| false),
+            Some(DiskChange::Unavailable)
+        );
     }
 
     #[test]

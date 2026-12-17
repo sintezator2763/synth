@@ -37,6 +37,7 @@ pub struct Config {
     pub colors: Colors,
     pub terminal: Terminal,
     pub interface: Interface,
+    pub buttons: Buttons,
     pub layout: Option<Layout>,
     pub workspace: workspace::Settings,
     pub animations: Animations,
@@ -464,6 +465,9 @@ fn parse_shortcut(text: &str) -> Result<egui::KeyboardShortcut, String> {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Interface {
+    #[serde(alias = "show_toolbar")]
+    pub show_sidebar: Option<bool>,
+    pub show_start_actions: bool,
     #[serde(alias = "enable_tabs")]
     pub show_tabs: bool,
     #[serde(alias = "enable_line_numbers")]
@@ -471,6 +475,8 @@ pub struct Interface {
     pub show_line_number_divider: bool,
     #[serde(alias = "enable_syntax_highlighting")]
     pub syntax_highlighting: bool,
+    pub syntax_max_bytes: usize,
+    pub highlight_current_line: bool,
     #[serde(alias = "enable_status_bar")]
     pub show_status_bar: bool,
     pub status_bar_height: f32,
@@ -489,13 +495,25 @@ pub struct Interface {
     pub editor_padding: i8,
 }
 
+impl Interface {
+    pub fn highlight_syntax(&self, bytes: usize) -> bool {
+        self.syntax_highlighting
+            && bytes > 0
+            && (self.syntax_max_bytes == 0 || bytes <= self.syntax_max_bytes)
+    }
+}
+
 impl Default for Interface {
     fn default() -> Self {
         Self {
+            show_sidebar: None,
+            show_start_actions: true,
             show_tabs: false,
             show_line_numbers: false,
             show_line_number_divider: true,
             syntax_highlighting: false,
+            syntax_max_bytes: 1048576,
+            highlight_current_line: true,
             show_status_bar: false,
             status_bar_height: 26.0,
             status_bar_font_size: 12.0,
@@ -759,6 +777,10 @@ impl Config {
             }
             Err(error) => return Err(format!("{}: {}", path.display(), crate::io_message(&error))),
         };
+        config
+            .buttons
+            .resolve(path.parent().unwrap_or_else(|| Path::new("")))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         let theme_path = path.with_file_name("theme.toml");
         match fs::read_to_string(&theme_path) {
             Ok(source) => {
@@ -802,6 +824,16 @@ impl Config {
         let bindings = config
             .bindings(path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        if config.buttons.show_shortcuts {
+            for button in config.buttons.actions.values_mut() {
+                button.shortcut = bindings.iter().find_map(|(shortcut, action)| match action {
+                    ShortcutAction::Synth(bound) if Some(bound) == button.command.as_ref() => {
+                        Some(*shortcut)
+                    }
+                    _ => None,
+                });
+            }
+        }
         Ok((config, bindings))
     }
 
@@ -1187,6 +1219,45 @@ mod tests {
     }
 
     #[test]
+    fn buttons_validate_commands_and_protect_external_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let source = r##"[buttons]
+sidebar = ["custom", "save"]
+[buttons.items.custom]
+label = "Сохранить всё"
+glyph = "S"
+color = "#4080ff"
+command = "synth saveall"
+"##;
+        fs::write(&path, source).unwrap();
+        let (config, _) = Config::load(&path).unwrap();
+        let buttons = config.buttons;
+        let custom = &buttons.actions["custom"];
+        assert_eq!(custom.command, Some(Command::SaveAll));
+        assert_eq!(custom.glyph.as_deref(), Some("S"));
+        assert_eq!(custom.color, Some(Color32::from_rgb(64, 128, 255)));
+        let reversed = vec!["save".to_owned(), "custom".to_owned()];
+        let updated = buttons
+            .edit(source, ButtonGroup::Sidebar, &reversed, directory.path())
+            .unwrap();
+        assert!(updated.contains("Сохранить всё"));
+        assert!(
+            buttons
+                .edit(&updated, ButtonGroup::Sidebar, &[], directory.path())
+                .is_err()
+        );
+        for invalid in [
+            source.replace("saveall", "unknown"),
+            source.replace("custom", "goto"),
+            source.replace("save\"", "missing\""),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
+    }
+
+    #[test]
     fn first_launch_creates_config_and_theme_and_preserves_user_changes() {
         let workspace = tempfile::tempdir().unwrap();
         let installation = workspace.path().join("synth");
@@ -1203,7 +1274,12 @@ mod tests {
             fs::read_to_string(&theme).unwrap(),
             include_str!("../theme.toml")
         );
-        assert_eq!(Config::load(&path).unwrap().1.len(), 24);
+        let bindings = Config::load(&path).unwrap().1;
+        assert_eq!(bindings.len(), 25);
+        assert!(bindings.iter().any(|(shortcut, action)| {
+            *shortcut == egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)
+                && matches!(action, ShortcutAction::Synth(Command::SearchPrevious))
+        }));
 
         let custom_theme = "mode = 'light'";
         fs::write(&theme, custom_theme).unwrap();
@@ -1516,5 +1592,399 @@ error = "#9A5678"
             Config::parse("[interface]\ntab_font_size = 13.0\ntab_min_width = 120.0").unwrap();
         assert_eq!(config.interface.tab_font_size, 13.0);
         assert_eq!(config.interface.tab_min_width, 120.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonGroup {
+    Sidebar,
+    Footer,
+    Start,
+    Tabs,
+    Panel,
+    Menu,
+}
+
+impl ButtonGroup {
+    pub const ALL: [Self; 6] = [
+        Self::Sidebar,
+        Self::Footer,
+        Self::Start,
+        Self::Tabs,
+        Self::Panel,
+        Self::Menu,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::Footer => "footer",
+            Self::Start => "start",
+            Self::Tabs => "tabs",
+            Self::Panel => "panel",
+            Self::Menu => "menu",
+        }
+    }
+
+    pub fn accepts(self, id: &str) -> bool {
+        match id {
+            "menu" => matches!(self, Self::Sidebar | Self::Footer),
+            "separator" => matches!(self, Self::Sidebar | Self::Footer | Self::Menu),
+            "goto" | "text_size" => self == Self::Menu,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ButtonOverride {
+    label: Option<String>,
+    tooltip: Option<String>,
+    icon: Option<workspace::UiIcon>,
+    glyph: Option<String>,
+    color: Option<HexColor>,
+    command: Option<String>,
+    hidden: bool,
+}
+
+pub struct Button {
+    pub label: String,
+    pub shortcut: Option<egui::KeyboardShortcut>,
+    pub tooltip: Option<String>,
+    pub icon: workspace::UiIcon,
+    pub glyph: Option<String>,
+    pub color: Option<Color32>,
+    pub command: Option<Command>,
+    pub hidden: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Buttons {
+    pub sidebar: Vec<String>,
+    pub footer: Vec<String>,
+    pub start: Vec<String>,
+    pub tabs: Vec<String>,
+    pub panel: Vec<String>,
+    pub menu: Vec<String>,
+    pub size: f32,
+    pub icon_size: f32,
+    pub spacing: f32,
+    pub rounding: u8,
+    pub show_labels: bool,
+    pub show_shortcuts: bool,
+    items: BTreeMap<String, ButtonOverride>,
+    #[serde(skip)]
+    pub actions: BTreeMap<String, Button>,
+}
+
+impl Default for Buttons {
+    fn default() -> Self {
+        use crate::command::{ActivityView, PanelView, ViewOption};
+        use crate::workspace::UiIcon as Icon;
+        use Command::*;
+        let list = |names: &str| names.split_whitespace().map(str::to_owned).collect();
+        let mut actions = BTreeMap::new();
+        for (id, label, icon, command) in [
+            ("menu", "Main menu", Icon::Menu, None),
+            ("new", "New file", Icon::Add, Some(New)),
+            ("open", "Open file", Icon::QuickFile, Some(OpenDialog)),
+            (
+                "folder",
+                "Open folder",
+                Icon::FolderOpen,
+                Some(OpenFolderDialog),
+            ),
+            ("save", "Save", Icon::Save, Some(Save)),
+            ("save_all", "Save all", Icon::Save, Some(SaveAll)),
+            (
+                "close",
+                "Close tab",
+                Icon::Close,
+                Some(Close { discard: false }),
+            ),
+            ("reopen", "Reopen closed tab", Icon::Clock, Some(Reopen)),
+            ("previous", "Previous tab", Icon::Left, Some(PreviousTab)),
+            ("next", "Next tab", Icon::Right, Some(NextTab)),
+            (
+                "explorer",
+                "Explorer",
+                Icon::Folder,
+                Some(Activity(ActivityView::Explorer)),
+            ),
+            (
+                "outline",
+                "Outline",
+                Icon::Outline,
+                Some(Activity(ActivityView::Outline)),
+            ),
+            (
+                "source_control",
+                "Source control",
+                Icon::Branch,
+                Some(Activity(ActivityView::SourceControl)),
+            ),
+            (
+                "timeline",
+                "Timeline",
+                Icon::Clock,
+                Some(Activity(ActivityView::Timeline)),
+            ),
+            (
+                "search",
+                "Find and replace",
+                Icon::Search,
+                Some(ToggleSearch),
+            ),
+            (
+                "quick_open",
+                "Quick open",
+                Icon::FileSearch,
+                Some(QuickOpen),
+            ),
+            (
+                "palette",
+                "Command palette",
+                Icon::Keyboard,
+                Some(OpenPalette),
+            ),
+            (
+                "terminal",
+                "Terminal",
+                Icon::TerminalPrompt,
+                Some(ToggleTerminal),
+            ),
+            (
+                "output",
+                "Output",
+                Icon::Outline,
+                Some(Panel(PanelView::Output)),
+            ),
+            (
+                "problems",
+                "Problems",
+                Icon::Alert,
+                Some(Panel(PanelView::Problems)),
+            ),
+            (
+                "settings",
+                "Edit settings",
+                Icon::Settings,
+                Some(ConfigEdit),
+            ),
+            (
+                "reload_settings",
+                "Restore saved settings",
+                Icon::Settings,
+                Some(ConfigReload),
+            ),
+            (
+                "duplicate",
+                "Duplicate line",
+                Icon::Copy,
+                Some(DuplicateLine),
+            ),
+            ("format", "Format document", Icon::Outline, Some(Format)),
+            ("wrap", "Word wrap", Icon::Wrap, Some(ToggleWrap)),
+            (
+                "numbers",
+                "Line numbers",
+                Icon::Outline,
+                Some(View(ViewOption::Numbers)),
+            ),
+            (
+                "highlight",
+                "Highlight current line",
+                Icon::Outline,
+                Some(View(ViewOption::Highlight)),
+            ),
+            ("tabs", "Tabs", Icon::Split, Some(View(ViewOption::Tabs))),
+            (
+                "status",
+                "Status bar",
+                Icon::Outline,
+                Some(View(ViewOption::Status)),
+            ),
+            (
+                "minimap",
+                "Minimap",
+                Icon::Split,
+                Some(View(ViewOption::Minimap)),
+            ),
+            (
+                "focus",
+                "Focus mode",
+                Icon::Focus,
+                Some(View(ViewOption::Focus)),
+            ),
+            (
+                "animations",
+                "Animations",
+                Icon::Clock,
+                Some(View(ViewOption::Animations)),
+            ),
+            (
+                "larger",
+                "Larger text",
+                Icon::Add,
+                Some(View(ViewOption::Larger)),
+            ),
+            (
+                "smaller",
+                "Smaller text",
+                Icon::Minus,
+                Some(View(ViewOption::Smaller)),
+            ),
+            (
+                "split_right",
+                "Split right",
+                Icon::Split,
+                Some(Split(false)),
+            ),
+            ("split_down", "Split down", Icon::Down, Some(Split(true))),
+            ("close_pane", "Close pane", Icon::Close, Some(SplitClose)),
+        ] {
+            actions.insert(
+                id.to_owned(),
+                Button {
+                    label: label.into(),
+                    tooltip: None,
+                    shortcut: None,
+                    icon,
+                    glyph: None,
+                    color: None,
+                    command,
+                    hidden: false,
+                },
+            );
+        }
+        Self {
+            sidebar: list(
+                "menu new open save separator explorer search quick_open source_control timeline outline",
+            ),
+            footer: list("palette terminal focus settings"),
+            start: Vec::new(),
+            panel: list("problems output terminal"),
+            tabs: Vec::new(),
+            menu: list(
+                "new open folder save save_all close reopen separator search duplicate format goto separator wrap numbers highlight tabs status minimap focus animations text_size separator split_right split_down close_pane settings reload_settings",
+            ),
+            size: 36.0,
+            icon_size: 21.0,
+            spacing: 4.0,
+            rounding: 7,
+            show_labels: false,
+            show_shortcuts: true,
+            items: BTreeMap::new(),
+            actions,
+        }
+    }
+}
+
+impl Buttons {
+    pub fn group(&self, group: ButtonGroup) -> &[String] {
+        match group {
+            ButtonGroup::Sidebar => &self.sidebar,
+            ButtonGroup::Footer => &self.footer,
+            ButtonGroup::Start => &self.start,
+            ButtonGroup::Tabs => &self.tabs,
+            ButtonGroup::Panel => &self.panel,
+            ButtonGroup::Menu => &self.menu,
+        }
+    }
+
+    fn resolve(&mut self, directory: &Path) -> Result<(), String> {
+        if !(24.0..=64.0).contains(&self.size)
+            || !(10.0..=self.size).contains(&self.icon_size)
+            || !(0.0..=24.0).contains(&self.spacing)
+            || self.rounding > 32
+        {
+            return Err(
+                "buttons: size 24–64, icon_size 10–size, spacing 0–24, rounding 0–32".into(),
+            );
+        }
+        for (id, item) in std::mem::take(&mut self.items) {
+            if id.trim().is_empty() || matches!(id.as_str(), "separator" | "goto" | "text_size") {
+                return Err(format!("buttons.items: invalid or reserved name {id:?}"));
+            }
+            if item.glyph.is_some() && item.icon.is_some() {
+                return Err(format!("buttons.items.{id}: choose either icon or glyph"));
+            }
+            let button = self.actions.entry(id.clone()).or_insert_with(|| Button {
+                label: id.clone(),
+                icon: workspace::UiIcon::More,
+                command: None,
+                glyph: None,
+                tooltip: None,
+                shortcut: None,
+                color: None,
+                hidden: false,
+            });
+            if let Some(command) = item.command {
+                button.command = Some(
+                    Command::parse_button(&command, directory)
+                        .map_err(|error| format!("buttons.items.{id}.command: {error}"))?,
+                );
+            }
+            if button.command.is_none() && id != "menu" {
+                return Err(format!("buttons.items.{id}: missing command"));
+            }
+            if let Some(label) = item.label {
+                button.label = label;
+            }
+            if let Some(icon) = item.icon {
+                button.icon = icon;
+            }
+            button.glyph = item.glyph;
+            button.color = item.color.map(|color| color.0);
+            button.tooltip = item.tooltip;
+            button.hidden = item.hidden;
+        }
+        for group in ButtonGroup::ALL {
+            for id in self.group(group) {
+                if !group.accepts(id)
+                    || !(self.actions.contains_key(id)
+                        || matches!(id.as_str(), "separator" | "goto" | "text_size"))
+                {
+                    return Err(format!(
+                        "buttons.{}: unknown or misplaced button {id:?}",
+                        group.key()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn edit(
+        &self,
+        source: &str,
+        group: ButtonGroup,
+        names: &[String],
+        directory: &Path,
+    ) -> Result<String, String> {
+        let mut current = Config::parse(source)?.buttons;
+        current.resolve(directory)?;
+        if current.group(group) != self.group(group) {
+            return Err("Buttons changed on disk. Reload settings first.".into());
+        }
+        let mut file = source
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| e.to_string())?;
+        if !file.contains_key("buttons") {
+            file["buttons"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        let table = file["buttons"]
+            .as_table_like_mut()
+            .ok_or("Expected a buttons table")?;
+        let array = names
+            .iter()
+            .map(String::as_str)
+            .collect::<toml_edit::Array>();
+        table.insert(group.key(), toml_edit::value(array));
+        let updated = file.to_string();
+        Config::parse(&updated)?.buttons.resolve(directory)?;
+        Ok(updated)
     }
 }
