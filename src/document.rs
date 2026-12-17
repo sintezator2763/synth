@@ -625,6 +625,14 @@ impl Document {
         Ok(format!("Cursor at {line}:{column}"))
     }
 
+    pub fn encoding_hint(&self) -> Option<Encoding> {
+        matches!(
+            self.saved_encoding,
+            Encoding::Utf16LeRaw | Encoding::Utf16BeRaw
+        )
+        .then_some(self.saved_encoding)
+    }
+
     pub fn encoding(&self) -> &'static str {
         self.encoding.label()
     }

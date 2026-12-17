@@ -592,6 +592,9 @@ impl Editor {
             self.layouts.remove(&pane);
             let view = self.views.entry(pane).or_default();
             if view.document != document.id {
+                if document.cursor != 0 && document.selection.is_none() {
+                    document.selection = Some(document.cursor..document.cursor);
+                }
                 *view = VirtualView {
                     document: document.id,
                     ..Default::default()
@@ -600,6 +603,12 @@ impl Editor {
             return view.show(ui, document, config, id, search_match, &mut self.syntax);
         }
         self.views.remove(&pane);
+        if document.cursor != 0
+            && document.selection.is_none()
+            && !self.prepared_views.contains(&(document.id, pane))
+        {
+            document.selection = Some(document.cursor..document.cursor);
+        }
         self.prepare_state(ui.ctx(), document, pane);
         let font = FontId::monospace(config.editor.font_size);
         let selected = document.selection.take();

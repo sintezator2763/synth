@@ -53,7 +53,7 @@ macro_rules! features {
             }
         }
 
-        #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
+        #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, Eq, Hash, PartialEq)]
         #[serde(rename_all = "snake_case")]
         pub enum Feature {
             $($variant,)+
@@ -1512,7 +1512,96 @@ pub struct Workspace {
     last_trash_result: Option<Reply>,
 }
 
+#[derive(serde::Serialize, Deserialize)]
+pub(crate) struct WorkspaceSession {
+    side: Option<Feature>,
+    bottom: Option<Feature>,
+    side_hidden: bool,
+    bottom_hidden: bool,
+    root: Option<std::ffi::OsString>,
+    expanded: Vec<std::ffi::OsString>,
+    #[serde(skip)]
+    directory: Option<Directory>,
+}
+
+impl WorkspaceSession {
+    pub fn load_tree(&mut self, cancel: &Cancellation) {
+        let Some(root) = self
+            .root
+            .take()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        else {
+            return;
+        };
+        let Ok(mut tree) = read_directory(root, 0, cancel) else {
+            return;
+        };
+        let expanded: std::collections::HashSet<_> = self.expanded.drain(..).collect();
+        let mut index = 0;
+        while index < tree.entries.len() && !cancel.stopped() {
+            let row = &tree.entries[index];
+            if row.directory
+                && expanded.contains(row.path.as_os_str())
+                && let Ok(mut children) = read_directory(row.path.clone(), row.depth + 1, cancel)
+            {
+                let space = MAX_VISIBLE_ENTRIES - tree.entries.len();
+                tree.limited |= children.limited || children.entries.len() > space;
+                children.entries.truncate(space);
+                tree.entries[index].expanded = true;
+                tree.entries.splice(index + 1..index + 1, children.entries);
+            }
+            index += 1;
+        }
+        self.directory = Some(tree);
+    }
+}
+
 impl Workspace {
+    pub fn session(&self) -> WorkspaceSession {
+        WorkspaceSession {
+            side: self.side,
+            bottom: self.bottom,
+            side_hidden: self.side_hidden,
+            bottom_hidden: self.bottom_hidden,
+            root: self
+                .explorer
+                .as_ref()
+                .and_then(|e| e.root.clone())
+                .map(PathBuf::into_os_string),
+            expanded: self
+                .explorer
+                .iter()
+                .flat_map(|e| &e.entries)
+                .filter(|row| row.expanded)
+                .map(|row| row.path.as_os_str().to_owned())
+                .collect(),
+            directory: None,
+        }
+    }
+
+    pub fn restore_session(&mut self, state: WorkspaceSession, settings: &Settings) {
+        if settings.activity {
+            self.side = state
+                .side
+                .filter(|f| SIDE.contains(f) && settings.enabled(*f));
+            self.side_hidden = state.side_hidden;
+        }
+        if settings.panel_tabs {
+            self.bottom = state
+                .bottom
+                .filter(|f| BOTTOM.contains(f) && settings.enabled(*f));
+            self.bottom_hidden = state.bottom_hidden;
+        }
+        if settings.explorer
+            && let Some(tree) = state.directory
+        {
+            let explorer = self.explorer.get_or_insert_with(Default::default);
+            explorer.input = tree.path.to_string_lossy().into_owned();
+            explorer.apply_directory(Ok(tree));
+        }
+    }
+
     pub fn quick_is_open(&self) -> bool {
         self.quick.is_some()
     }
@@ -3504,6 +3593,98 @@ mod tests {
     }
 
     #[test]
+    fn session_restores_tabs_panes_and_expanded_folders_from_current_disk_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dir = root.join("Проект/src");
+        fs::create_dir_all(&dir).unwrap();
+        let settings = root.join("config.toml");
+        fs::write(&settings, "[editor]\nrecover_unsaved_documents=false\n[workspace]\nactivity=true\nexplorer=true\noutline=true\npanel_tabs=true\noutput=true").unwrap();
+        let first = dir.join("один");
+        let removed = dir.join("removed");
+        let last = dir.join("two");
+        for path in [&first, &removed, &last] {
+            fs::write(path, "abcdef").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = Synth::new(&ctx, root.join("editor"), settings.clone());
+        for action in [
+            ExplorerAction::Root(root.join("Проект").into()),
+            ExplorerAction::Expand(dir.clone().into()),
+        ] {
+            app.execute(&ctx, Command::Explorer(action)).unwrap();
+            until(|| {
+                app.poll_workspace(&ctx);
+                app.workspace.explorer.as_ref().unwrap().directory.is_none()
+            });
+        }
+        app.workspace.side = Some(Feature::Outline);
+        app.workspace.bottom = Some(Feature::Output);
+        app.workspace.bottom_hidden = false;
+        app.documents.open(&first).unwrap();
+        app.documents.current_mut().cursor = 3;
+        app.execute(&ctx, Command::Split(true)).unwrap();
+        app.documents.open(&removed).unwrap();
+        app.documents.open(&last).unwrap();
+        app.documents.current_mut().cursor = 5;
+        app.documents.current_mut().wrap_lines = Some(false);
+        app.documents.current_mut().text.push_str("private draft");
+        app.documents.current_mut().text_changed();
+        app.execute(&ctx, Command::SplitNext).unwrap();
+        app.save_session().unwrap();
+        drop(app);
+        assert!(
+            !fs::read_to_string(root.join("session.json"))
+                .unwrap()
+                .contains("private draft")
+        );
+        fs::remove_file(removed).unwrap();
+        fs::write(&last, "я").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Synth::new(&ctx, root.join("restarted"), settings);
+        until(|| app.poll_restore(&ctx));
+        assert_eq!(app.documents.items.len(), 2);
+        assert_eq!(app.documents.current().path.as_ref(), Some(&first));
+        assert_eq!(app.documents.current().cursor, 3);
+        assert_eq!(app.pane_ids(), [0, 1]);
+        app.execute(&ctx, Command::SplitNext).unwrap();
+        assert_eq!(app.documents.current().path.as_ref(), Some(&last));
+        assert_eq!(app.documents.current().text, "я");
+        assert_eq!(app.documents.current().cursor, 1);
+        assert_eq!(app.documents.current().wrap_lines, Some(false));
+        assert_eq!(app.workspace.side, Some(Feature::Outline));
+        assert_eq!(app.workspace.bottom, Some(Feature::Output));
+        assert!(!app.workspace.bottom_hidden);
+        let tree = app.workspace.explorer.unwrap();
+        assert!(tree.entries.iter().any(|e| e.path == dir && e.expanded));
+        assert_eq!(tree.entries.len(), 3);
+    }
+
+    #[test]
+    fn damaged_session_does_not_block_explicit_open_and_can_be_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = temp.path().join("config.toml");
+        let cache = temp.path().join("session.json");
+        fs::write(&settings, "[editor]\nrecover_unsaved_documents=false").unwrap();
+        fs::write(&cache, "{").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Synth::new(&ctx, temp.path().join("editor"), settings.clone());
+        app.queue_open(&ctx, settings.clone(), None, None).unwrap();
+        until(|| app.poll_restore(&ctx));
+        until(|| {
+            app.poll_open_files(&ctx);
+            app.opening.is_none()
+        });
+        assert_eq!(
+            app.documents.current().path,
+            Some(settings.canonicalize().unwrap())
+        );
+        app.config.editor.restore_session = false;
+        app.save_session().unwrap();
+        assert!(!cache.exists());
+    }
+
+    #[test]
     fn explorer_creates_and_renames_without_overwriting_or_losing_live_edits() {
         let temp = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(temp.path()).unwrap();
@@ -3774,6 +3955,19 @@ mod tests {
         );
         frame(&config, vec![egui::Event::PointerMoved(end)]);
         assert_eq!(frame(&config, vec![button(end, false)]), end.x);
+        let sizes = crate::layout::panel_sizes(&ctx, |sizes| sizes.clone());
+        let next = egui::Context::default();
+        crate::layout::panel_sizes(&next, |saved| *saved = sizes);
+        let _ = next.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                Workspace::default().show_default(ctx, &documents, &config, true);
+                assert_eq!(ctx.available_rect().left(), end.x);
+            },
+        );
         config.workspace.explorer_resizable = false;
         assert_eq!(frame(&config, vec![]), start.x);
     }

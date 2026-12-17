@@ -10,6 +10,7 @@ auto_indent = false
 # formatter = "rustfmt --emit stdout"
 wrap_lines = true
 recover_unsaved_documents = true
+restore_session = true
 
 [interface]
 show_sidebar = true

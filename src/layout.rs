@@ -11,6 +11,12 @@ use crate::{
     workspace::{Feature, Workspace},
 };
 
+pub(crate) type PanelSizes = BTreeMap<u64, f32>;
+
+pub(crate) fn panel_sizes<R>(ctx: &egui::Context, f: impl FnOnce(&mut PanelSizes) -> R) -> R {
+    ctx.data_mut(|data| f(data.get_temp_mut_or_default(egui::Id::new("session panel sizes"))))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Layout {
@@ -50,6 +56,12 @@ impl Dock {
         resize: Option<std::ops::RangeInclusive<f32>>,
         contents: impl FnOnce(&mut Ui),
     ) {
+        let size = if let Some(range) = &resize {
+            panel_sizes(ctx, |sizes| sizes.get(&id.value()).copied().unwrap_or(size))
+                .clamp(*range.start(), *range.end())
+        } else {
+            size
+        };
         let fill = |ui: &mut Ui| {
             if self.horizontal() {
                 ui.set_min_height(ui.max_rect().height());
@@ -66,7 +78,7 @@ impl Dock {
                 }
                 .show_separator_line(false)
                 .frame(frame);
-                let panel = if let Some(range) = resize {
+                let panel = if let Some(range) = resize.clone() {
                     panel
                         .resizable(true)
                         .default_height(size)
@@ -83,13 +95,18 @@ impl Dock {
                 }
                 .show_separator_line(false)
                 .frame(frame);
-                let panel = if let Some(range) = resize {
+                let panel = if let Some(range) = resize.clone() {
                     panel.resizable(true).default_width(size).width_range(range)
                 } else {
                     panel.resizable(false).exact_width(size)
                 };
                 panel.show(ctx, fill);
             }
+        }
+        if resize.is_some()
+            && let Some(state) = egui::containers::panel::PanelState::load(ctx, id)
+        {
+            panel_sizes(ctx, |sizes| sizes.insert(id.value(), self.span(state.rect)));
         }
     }
 }

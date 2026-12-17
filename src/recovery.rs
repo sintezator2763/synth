@@ -7,7 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::document::{Documents, Draft};
+use crate::{
+    PaneLayout, PaneState, Synth,
+    document::{Document, Documents, Draft, Encoding},
+    layout, workspace,
+};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 pub struct Recovery {
     _lock: File,
@@ -43,9 +49,13 @@ fn write_snapshot(path: &Path, drafts: &[&Draft]) -> io::Result<()> {
             result => result,
         };
     }
+    write_json(path, &drafts)
+}
+
+fn write_json(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
     let mut output = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     let mut writer = BufWriter::new(output.as_file_mut());
-    serde_json::to_writer(&mut writer, drafts)?;
+    serde_json::to_writer(&mut writer, value)?;
     writer.flush()?;
     drop(writer);
     output.as_file().sync_all()?;
@@ -244,6 +254,172 @@ impl Drop for Recovery {
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Tab {
+    id: u64,
+    path: std::ffi::OsString,
+    encoding: Option<Encoding>,
+    cursor: usize,
+    wrap_lines: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Session {
+    tabs: Vec<Tab>,
+    active: u64,
+    layout: PaneLayout,
+    panes: HashMap<u64, PaneState>,
+    active_pane: u64,
+    workspace: workspace::WorkspaceSession,
+    sizes: layout::PanelSizes,
+}
+
+pub(crate) struct Restored {
+    session: Session,
+    documents: Documents,
+}
+
+impl Session {
+    fn load(
+        mut self,
+        cancel: &workspace::Cancellation,
+        explorer: bool,
+    ) -> Result<Restored, String> {
+        let mut leaves = Vec::new();
+        self.layout.leaves(egui::Rect::ZERO, &mut leaves);
+        let mut ids = std::collections::HashSet::new();
+        if leaves.len() > 16
+            || leaves.len() != self.panes.len()
+            || !self.panes.contains_key(&self.active_pane)
+            || leaves.iter().any(|(id, _)| {
+                !ids.insert(*id) || !self.panes.contains_key(id) || *id > u32::MAX as u64
+            })
+        {
+            return Err("Invalid pane layout".into());
+        }
+        let mut documents = Documents::default();
+        let mut mapping = HashMap::new();
+        for tab in self.tabs.drain(..) {
+            if cancel.stopped() {
+                return Err("Cancelled".into());
+            }
+            let path = PathBuf::from(tab.path);
+            if !path.is_absolute() || fs::canonicalize(&path).as_ref().ok() != Some(&path) {
+                continue;
+            }
+            let Ok(mut doc) = Document::read_path(path, tab.encoding, Some(&|| cancel.stopped()))
+            else {
+                continue;
+            };
+            doc.cursor = doc.edit_cursor(tab.cursor);
+            doc.selection = Some(doc.cursor..doc.cursor);
+            doc.wrap_lines = tab.wrap_lines;
+            documents.open_prepared(doc)?;
+            mapping.insert(tab.id, documents.active);
+        }
+        documents.active = mapping.get(&self.active).copied().unwrap_or(0);
+        for pane in self.panes.values_mut() {
+            pane.document = mapping
+                .get(&pane.document)
+                .map(|&index| documents.items[index].id)
+                .unwrap_or(documents.current().id);
+            pane.cursors = std::mem::take(&mut pane.cursors)
+                .into_iter()
+                .filter_map(|(old, (cursor, _))| {
+                    let doc = &documents.items[*mapping.get(&old)?];
+                    Some((doc.id, (doc.edit_cursor(cursor), None)))
+                })
+                .collect();
+        }
+        if explorer {
+            self.workspace.load_tree(cancel);
+        }
+        Ok(Restored {
+            session: self,
+            documents,
+        })
+    }
+}
+
+impl Synth {
+    pub(crate) fn begin_restore(&mut self, ctx: &egui::Context) {
+        let path = self.config_path.with_file_name("session.json");
+        if !path.is_file() {
+            return;
+        }
+        let explorer = self.config.workspace.explorer;
+        match workspace::Job::start(ctx, move |cancel| {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            let session: Session =
+                serde_json::from_reader(BufReader::new(file)).map_err(|e| e.to_string())?;
+            session.load(cancel, explorer)
+        }) {
+            Ok(job) => self.restoring = Some(job),
+            Err(error) => self.notice = Some(Err(error)),
+        }
+    }
+
+    pub(crate) fn poll_restore(&mut self, ctx: &egui::Context) -> bool {
+        let Some(result) = workspace::poll(&mut self.restoring) else {
+            return false;
+        };
+        match result {
+            Ok(Restored { session, documents }) => {
+                self.documents = documents;
+                self.layout = session.layout;
+                self.panes = session.panes;
+                self.active_pane = session.active_pane;
+                self.next_pane = self.panes.keys().max().unwrap() + 1;
+                self.restore_tab_cursor();
+                self.workspace
+                    .restore_session(session.workspace, &self.config.workspace);
+                layout::panel_sizes(ctx, |sizes| *sizes = session.sizes);
+            }
+            Err(error) => self.notice = Some(Err(format!("Session: {error}"))),
+        }
+        self.start_next_open(ctx);
+        true
+    }
+
+    pub(crate) fn save_session(&mut self) -> io::Result<()> {
+        if self.restoring.is_some() || self.config_error.is_some() {
+            return Ok(());
+        }
+        let path = self.config_path.with_file_name("session.json");
+        if !self.config.editor.restore_session {
+            return match fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+        }
+        self.remember_pane();
+        let tabs = self
+            .documents
+            .items
+            .iter()
+            .filter_map(|doc| {
+                Some(Tab {
+                    id: doc.id,
+                    path: doc.path.as_ref()?.as_os_str().to_owned(),
+                    encoding: doc.encoding_hint(),
+                    cursor: doc.cursor,
+                    wrap_lines: doc.wrap_lines,
+                })
+            })
+            .collect();
+        let session = Session {
+            tabs,
+            active: self.documents.current().id,
+            layout: self.layout.clone(),
+            panes: self.panes.clone(),
+            active_pane: self.active_pane,
+            workspace: self.workspace.session(),
+            sizes: layout::panel_sizes(&self.session_ctx, |sizes| sizes.clone()),
+        };
+        write_json(&path, &session)
     }
 }
 

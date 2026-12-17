@@ -81,6 +81,7 @@ pub struct Editor {
     pub formatter: Option<String>,
     pub wrap_lines: bool,
     pub recover_unsaved_documents: bool,
+    pub restore_session: bool,
     pub font_size: f32,
 }
 
@@ -94,6 +95,7 @@ impl Default for Editor {
             formatter: None,
             wrap_lines: true,
             recover_unsaved_documents: true,
+            restore_session: true,
             font_size: 16.0,
         }
     }

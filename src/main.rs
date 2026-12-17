@@ -72,6 +72,7 @@ struct WatchedDocument {
     checking: Option<workspace::Job<Option<DiskChange>>>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum PaneLayout {
     Leaf(u64),
     Split {
@@ -138,7 +139,7 @@ impl PaneLayout {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PaneState {
     document: u64,
     cursors: HashMap<u64, (usize, Option<std::ops::Range<usize>>)>,
@@ -170,6 +171,8 @@ struct Synth {
     editor: Editor,
     search_bar: SearchBar,
     workspace: workspace::Workspace,
+    restoring: Option<workspace::Job<recovery::Restored>>,
+    session_ctx: egui::Context,
     recovery: Option<Recovery>,
     recovery_error: Option<String>,
     terminal: Option<Terminal>,
@@ -258,6 +261,8 @@ impl Synth {
             editor: Editor::default(),
             search_bar: SearchBar::default(),
             workspace: workspace::Workspace::default(),
+            restoring: None,
+            session_ctx: ctx.clone(),
             recovery: None,
             recovery_error: None,
             terminal: None,
@@ -281,6 +286,9 @@ impl Synth {
         ctx.set_visuals(app.config.palette().visuals(app.config.editor.theme));
         let _ = app.reload_config(ctx);
         app.workspace.bottom_hidden = app.config.layout.is_none();
+        if app.config.editor.restore_session && app.config_error.is_none() {
+            app.begin_restore(ctx);
+        }
         app
     }
 
@@ -1651,7 +1659,9 @@ impl Synth {
             encoding,
             respond,
         });
-        self.start_next_open(ctx);
+        if self.restoring.is_none() {
+            self.start_next_open(ctx);
+        }
         Ok(String::new())
     }
 
@@ -1822,6 +1832,12 @@ impl Synth {
 }
 
 impl eframe::App for Synth {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Err(error) = self.save_session() {
+            eprintln!("Session: {error}");
+        }
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if self.focus(ctx) == Focus::Terminal {
             terminal::restore_modified_copy_key(input);
@@ -1832,6 +1848,17 @@ impl eframe::App for Synth {
         #[cfg(windows)]
         if std::mem::take(&mut self.maximize_on_startup) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        if self.restoring.is_some() && !self.poll_restore(ctx) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.centered_and_justified(|ui| {
+                    if ui.button("Restoring session… Cancel").clicked() {
+                        self.restoring = None;
+                        self.start_next_open(ctx);
+                    }
+                });
+            });
+            return;
         }
         self.poll_settings_reload(ctx);
         while let Ok((id, revision, result)) = self.formatted.1.try_recv() {
